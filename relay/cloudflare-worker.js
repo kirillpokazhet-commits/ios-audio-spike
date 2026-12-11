@@ -1,0 +1,132 @@
+/**
+ * Бесплатный Stateless Cloudflare Worker (0 байт хранения, $0/мес).
+ * Проксирует поиск и потоковое скачивание с two.imusic.fm (или другого зеркала),
+ * добавляя CORS-заголовки для PWA на iPhone.
+ *
+ * Деплой: cd relay && npx wrangler deploy
+ */
+const DEFAULT_ORIGIN = 'https://two.imusic.fm';
+const UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Personal-Token',
+  'Access-Control-Expose-Headers': 'Content-Length, Content-Type',
+};
+
+function decodeHtmlEntities(str) {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&ndash;/g, '–')
+    .replace(/&mdash;/g, '—')
+    .replace(/&nbsp;/g, ' ')
+    .trim();
+}
+
+function parseImusicTracks(html, baseOrigin) {
+  const tracks = [];
+  const liRegex = /<li\s+class="track"([\s\S]*?)<\/li>/gi;
+  let match;
+
+  while ((match = liRegex.exec(html)) !== null) {
+    const block = match[0];
+    const idMatch = block.match(/data-id="([^"]+)"/i);
+    const mp3Match = block.match(/data-mp3="([^"]+)"/i);
+    const durMatch = block.match(/data-duration="(\d+)"/i);
+    const imgMatch = block.match(/<img[^>]+src="([^"]+)"/i);
+    const artistMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<b><a[^>]*>([\s\S]*?)<\/a><\/b>/i);
+    const titleMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<em><a[^>]*>([\s\S]*?)<\/a><\/em>/i);
+
+    if (!idMatch || !mp3Match) continue;
+
+    const mp3Path = decodeHtmlEntities(mp3Match[1]);
+    const artist = artistMatch ? decodeHtmlEntities(artistMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Artist';
+    const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Title';
+    const durationSec = durMatch ? Math.round(Number(durMatch[1]) / 1000) : 0;
+    const coverUrl = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
+
+    tracks.push({
+      id: `imusic:${idMatch[1]}`,
+      sourceId: 'imusic',
+      title,
+      artist,
+      album: '',
+      durationSec,
+      coverUrl,
+      downloadUrl: mp3Path.startsWith('http') ? mp3Path : `${baseOrigin}${mp3Path}`,
+    });
+  }
+
+  return tracks;
+}
+
+function isAllowedHost(urlStr, allowedBase) {
+  try {
+    const u = new URL(urlStr);
+    const base = new URL(allowedBase);
+    return (
+      u.protocol === 'https:' &&
+      (u.hostname === base.hostname || u.hostname.endsWith('.imusic.fm') || u.hostname === 'imusic.fm')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export default {
+  async fetch(request) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const reqUrl = new URL(request.url);
+    const baseOrigin = (reqUrl.searchParams.get('origin') || DEFAULT_ORIGIN).replace(/\/+$/, '');
+
+    if (reqUrl.pathname === '/health') {
+      return Response.json({ ok: true, mode: 'cloudflare-worker', defaultOrigin: DEFAULT_ORIGIN }, { headers: CORS_HEADERS });
+    }
+
+    if (reqUrl.pathname === '/api/imusic/search') {
+      const q = (reqUrl.searchParams.get('q') || '').trim();
+      if (!q) return Response.json({ tracks: [] }, { headers: CORS_HEADERS });
+
+      const upstream = await fetch(`${baseOrigin}/search/${encodeURIComponent(q)}/`, {
+        headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
+      });
+      if (!upstream.ok) {
+        return Response.json({ error: `Upstream HTTP ${upstream.status}` }, { status: 502, headers: CORS_HEADERS });
+      }
+      const html = await upstream.text();
+      return Response.json({ tracks: parseImusicTracks(html, baseOrigin) }, { headers: CORS_HEADERS });
+    }
+
+    if (reqUrl.pathname === '/api/imusic/download') {
+      const target = reqUrl.searchParams.get('url') || '';
+      if (!target || !isAllowedHost(target, baseOrigin)) {
+        return Response.json({ error: 'Invalid URL' }, { status: 400, headers: CORS_HEADERS });
+      }
+
+      const upstream = await fetch(target, {
+        headers: { 'User-Agent': UA, Referer: `${baseOrigin}/` },
+      });
+      if (!upstream.ok) {
+        return Response.json({ error: `Download HTTP ${upstream.status}` }, { status: 502, headers: CORS_HEADERS });
+      }
+
+      const headers = new Headers(CORS_HEADERS);
+      headers.set('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
+      const len = upstream.headers.get('content-length');
+      if (len) headers.set('Content-Length', len);
+
+      return new Response(upstream.body, { status: 200, headers });
+    }
+
+    return Response.json({ error: 'Not found' }, { status: 404, headers: CORS_HEADERS });
+  },
+};

@@ -1,5 +1,6 @@
 export interface LocalTrack {
   id: string;
+  sourceTrackId?: string;
   title: string;
   artist: string;
   album: string;
@@ -8,8 +9,28 @@ export interface LocalTrack {
   sizeBytes: number;
   durationSec: number;
   opfsPath: string;
+  coverOpfsPath?: string;
   addedAt: number;
-  isSynthetic?: boolean;
+}
+
+export interface Playlist {
+  id: string;
+  name: string;
+  trackIds: string[];
+  createdAt: number;
+  isSystem?: boolean;
+}
+
+export interface ExternalTrackCandidate {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationSec: number;
+  coverUrl: string;
+  downloadUrl: string;
 }
 
 export interface StorageQuotaInfo {
@@ -20,7 +41,7 @@ export interface StorageQuotaInfo {
 }
 
 export type TransitionMode = 'pre-end' | 'ended';
-
+export type RepeatMode = 'off' | 'all' | 'one';
 export type PlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
 export interface PlayerStateSnapshot {
@@ -31,6 +52,8 @@ export interface PlayerStateSnapshot {
   duration: number;
   transitionMode: TransitionMode;
   audioSessionEnabled: boolean;
+  shuffle: boolean;
+  repeat: RepeatMode;
   queueLength: number;
   errorMessage: string | null;
 }
@@ -39,6 +62,6 @@ export interface DiagnosticLogEntry {
   ts: number;
   timeStr: string;
   visibility: DocumentVisibilityState;
-  category: 'AUDIO' | 'OPFS' | 'MEDIA_SESSION' | 'SYSTEM' | 'ERROR';
+  category: 'AUDIO' | 'OPFS' | 'MEDIA_SESSION' | 'SEARCH' | 'SYSTEM' | 'ERROR';
   message: string;
 }

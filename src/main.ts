@@ -3,33 +3,94 @@ import { registerSW } from 'virtual:pwa-register';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
 import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
-import { generateSyntheticTrack } from './core/syntheticTracks';
-import type { DiagnosticLogEntry, LocalTrack, PlayerStateSnapshot, StorageQuotaInfo } from './core/types';
+import { ImusicProvider } from './core/sources/ImusicProvider';
+import { InternetArchiveProvider } from './core/sources/InternetArchiveProvider';
+import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvider';
+import { downloadCandidateToLibrary } from './core/sources/downloadService';
+import type {
+  DiagnosticLogEntry,
+  ExternalTrackCandidate,
+  LocalTrack,
+  PlayerStateSnapshot,
+  Playlist,
+  StorageQuotaInfo,
+} from './core/types';
 
 registerSW({
   immediate: true,
   onOfflineReady() {
-    diagLog.log('SYSTEM', 'Service Worker: App Shell готов к работе в авиарежиме');
+    diagLog.log('SYSTEM', 'PWA готова к офлайн-работе');
   },
 });
+
+const CONFIG_KEY = 'gem_music_source_config_v1';
 
 const storage = new OpfsStorageAdapter();
 const engine = new Html5AudioEngine(storage);
 
+const providers: ISourceProvider[] = [new ImusicProvider(), new InternetArchiveProvider()];
+
+type TabId = 'library' | 'playlists' | 'search';
+
+let activeTab: TabId = 'search';
+let selectedPlaylistId: string | null = null;
+let selectedProviderId = 'imusic';
+
 let tracks: LocalTrack[] = [];
+let playlists: Playlist[] = [];
+let coverUrls = new Map<string, string>();
 let quota: StorageQuotaInfo = { usageBytes: 0, quotaBytes: 0, persisted: false, opfsSupported: false };
 let playerState: PlayerStateSnapshot = engine.getState();
 let logs: DiagnosticLogEntry[] = diagLog.getEntries();
-let isBusy = false;
 
-const isStandalone =
-  window.matchMedia('(display-mode: standalone)').matches ||
-  Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
-const hasAudioSession = 'audioSession' in navigator;
-const hasMediaSession = 'mediaSession' in navigator;
+let libraryFilter = '';
+let searchQuery = '';
+let searchResults: ExternalTrackCandidate[] = [];
+let isSearching = false;
+let searchError: string | null = null;
+let downloadProgressMap = new Map<string, string>();
+
+let playlistModalTrackId: string | null = null;
+let showNowPlaying = false;
+let showSettings = false;
+
+function loadConfig(): SourceConfig {
+  let cfg: SourceConfig = { relayUrl: '', imusicOrigin: 'https://two.imusic.fm' };
+  try {
+    const raw = localStorage.getItem(CONFIG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SourceConfig>;
+      cfg = {
+        relayUrl: parsed.relayUrl || '',
+        imusicOrigin: parsed.imusicOrigin || 'https://two.imusic.fm',
+      };
+    }
+  } catch {
+    // ignore
+  }
+
+  // Автоматический захват ?relay=https://... из ссылки (удобно при первом открытии на iPhone)
+  const params = new URLSearchParams(window.location.search);
+  const relayFromUrl = params.get('relay');
+  if (relayFromUrl) {
+    cfg.relayUrl = relayFromUrl.trim().replace(/\/+$/, '');
+    saveConfig(cfg);
+  }
+  return cfg;
+}
+
+function saveConfig(cfg: SourceConfig): void {
+  try {
+    localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore
+  }
+}
+
+let sourceConfig: SourceConfig = loadConfig();
 
 function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  if (!Number.isFinite(sec) || sec <= 0) return '0:00';
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
@@ -41,7 +102,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(0)} KB`;
 }
 
-function escapeHtml(str: string): string {
+function esc(str: string): string {
   return str
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -57,270 +118,748 @@ function guessMimeType(file: File): string {
   if (lower.endsWith('.wav')) return 'audio/wav';
   if (lower.endsWith('.flac')) return 'audio/flac';
   if (lower.endsWith('.aac')) return 'audio/aac';
-  if (lower.endsWith('.ogg')) return 'audio/ogg';
   return 'audio/mpeg';
 }
 
-function cleanTitle(fileName: string): string {
-  return fileName.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim();
-}
-
-async function refreshLibrary(): Promise<void> {
-  tracks = await storage.listTracks();
-  quota = await storage.getQuotaInfo();
-  engine.setQueue(tracks);
-  render();
-}
-
-async function handleGenerateSynthetic(): Promise<void> {
-  if (isBusy) return;
-  isBusy = true;
-  render();
-  try {
-    diagLog.log('SYSTEM', 'Генерация 5 тестовых WAV-треков по 16 сек в OPFS...');
-    for (let i = 0; i < 5; i++) {
-      const synth = generateSyntheticTrack(i, 16);
-      await storage.saveAudioFile(synth.blob, {
-        id: `synth-${i + 1}-${Date.now()}`,
-        title: synth.title,
-        artist: synth.artist,
-        album: synth.album,
-        fileName: synth.fileName,
-        mimeType: synth.mimeType,
-        durationSec: synth.durationSec,
-        isSynthetic: true,
-      });
-    }
-    await refreshLibrary();
-  } catch (err) {
-    diagLog.log('ERROR', `Ошибка генерации: ${String(err)}`);
-  } finally {
-    isBusy = false;
-    render();
+function parseFileName(fileName: string): { artist: string; title: string } {
+  const base = fileName.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim();
+  const dash = base.indexOf(' - ');
+  if (dash > 0) {
+    return { artist: base.slice(0, dash).trim(), title: base.slice(dash + 3).trim() };
   }
+  return { artist: 'Локальный файл', title: base };
+}
+
+async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
+  tracks = await storage.listTracks();
+  playlists = await storage.listPlaylists();
+  quota = await storage.getQuotaInfo();
+
+  for (const t of tracks) {
+    if (t.coverOpfsPath && !coverUrls.has(t.id)) {
+      const url = await storage.getTrackCoverUrl(t);
+      if (url) coverUrls.set(t.id, url);
+    }
+  }
+
+  if (syncQueueIfIdle && playerState.queueLength === 0 && tracks.length > 0) {
+    engine.setQueue(tracks);
+  }
+  render();
 }
 
 async function handleImportFiles(fileList: FileList | null): Promise<void> {
-  if (!fileList || fileList.length === 0 || isBusy) return;
-  isBusy = true;
+  if (!fileList || fileList.length === 0) return;
+  for (const file of Array.from(fileList)) {
+    const id = crypto.randomUUID ? crypto.randomUUID() : `imp-${Date.now()}-${Math.random()}`;
+    const { artist, title } = parseFileName(file.name);
+    await storage.saveAudioFile(file, {
+      id,
+      title,
+      artist,
+      album: 'Импорт',
+      fileName: file.name,
+      mimeType: guessMimeType(file),
+      durationSec: 0,
+    });
+  }
+  await refreshLibrary(true);
+}
+
+async function handleSearch(): Promise<void> {
+  const q = searchQuery.trim();
+  if (!q || isSearching) return;
+  const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
+
+  isSearching = true;
+  searchError = null;
   render();
+
   try {
-    const files = Array.from(fileList);
-    diagLog.log('SYSTEM', `Импорт ${files.length} локальных файлов в OPFS...`);
-    for (const file of files) {
-      const id = crypto.randomUUID ? crypto.randomUUID() : `f-${Date.now()}-${Math.random()}`;
-      await storage.saveAudioFile(file, {
-        id,
-        title: cleanTitle(file.name),
-        artist: 'Imported Audio',
-        album: 'Local Files',
-        fileName: file.name,
-        mimeType: guessMimeType(file),
-        durationSec: 0,
-      });
+    diagLog.log('SEARCH', `Поиск "${q}" через ${provider.name}`);
+    searchResults = await provider.search(q, sourceConfig);
+    if (searchResults.length === 0) {
+      searchError = 'Ничего не найдено. Попробуйте изменить запрос.';
     }
-    await refreshLibrary();
   } catch (err) {
-    diagLog.log('ERROR', `Ошибка импорта: ${String(err)}`);
+    searchResults = [];
+    searchError = err instanceof Error ? err.message : String(err);
+    diagLog.log('ERROR', `Поиск ошибка: ${searchError}`);
   } finally {
-    isBusy = false;
+    isSearching = false;
     render();
   }
 }
 
-async function handleClearAll(): Promise<void> {
-  if (isBusy) return;
-  engine.stop();
-  await storage.clearAll();
-  await refreshLibrary();
+async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promise<void> {
+  if (downloadProgressMap.has(candidate.id)) return;
+  const provider = providers.find((p) => p.id === candidate.sourceId);
+  if (!provider) return;
+
+  downloadProgressMap.set(candidate.id, '0%');
+  render();
+
+  try {
+    await downloadCandidateToLibrary(candidate, provider, sourceConfig, storage, (p) => {
+      const label = p.percent !== null ? `${p.percent}%` : formatBytes(p.loadedBytes);
+      downloadProgressMap.set(candidate.id, label);
+      const btn = document.querySelector<HTMLButtonElement>(`[data-dl-id="${CSS.escape(candidate.id)}"]`);
+      if (btn) btn.textContent = label;
+    });
+    downloadProgressMap.delete(candidate.id);
+    await refreshLibrary(true);
+  } catch (err) {
+    downloadProgressMap.delete(candidate.id);
+    searchError = `Не удалось скачать "${candidate.title}": ${err instanceof Error ? err.message : String(err)}`;
+    diagLog.log('ERROR', searchError);
+    render();
+  }
+}
+
+function findLocalBySourceId(sourceTrackId: string): LocalTrack | undefined {
+  return tracks.find((t) => t.sourceTrackId === sourceTrackId);
+}
+
+function getPlaylistTracks(pl: Playlist): LocalTrack[] {
+  const map = new Map(tracks.map((t) => [t.id, t]));
+  return pl.trackIds.map((id) => map.get(id)).filter((t): t is LocalTrack => Boolean(t));
+}
+
+function renderCover(track: LocalTrack | null, fallbackEmoji = '🎵'): string {
+  if (!track) return fallbackEmoji;
+  const url = coverUrls.get(track.id);
+  return url ? `<img src="${url}" alt="" />` : fallbackEmoji;
+}
+
+function renderLibraryTab(): string {
+  const q = libraryFilter.trim().toLowerCase();
+  const visible = q
+    ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q))
+    : tracks;
+
+  return `
+    <div class="page">
+      <div class="action-bar">
+        <button id="btn-play-all" class="primary" ${visible.length === 0 ? 'disabled' : ''}>▶ Слушать всё</button>
+        <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>🔀 Вперемешку</button>
+        <label class="file-btn" for="import-files-input">+ Файлы</label>
+        <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac" />
+      </div>
+
+      ${
+        tracks.length > 0
+          ? `<input id="lib-filter" class="text-input" type="search" placeholder="Фильтр по скачанным (${tracks.length})..." value="${esc(libraryFilter)}" />`
+          : ''
+      }
+
+      ${
+        visible.length === 0
+          ? `<div class="empty-state">
+              ${
+                tracks.length === 0
+                  ? 'Пока нет скачанных песен.<br/>Откройте вкладку <b>«Поиск»</b>, найдите любимый трек и нажмите <b>«Скачать»</b> — он сразу появится здесь и будет играть без интернета.'
+                  : 'По фильтру ничего не найдено.'
+              }
+            </div>`
+          : `<div class="track-list">
+              ${visible
+                .map((t, idx) => {
+                  const isCurrent = playerState.currentTrack?.id === t.id;
+                  return `
+                    <div class="track-row ${isCurrent ? 'playing' : ''}">
+                      <div class="cover" data-play-lib="${idx}">${renderCover(t)}</div>
+                      <div class="track-meta" data-play-lib="${idx}">
+                        <div class="track-title">${esc(t.title)}</div>
+                        <div class="track-sub">${esc(t.artist)} · ${t.durationSec ? formatTime(t.durationSec) + ' · ' : ''}${formatBytes(t.sizeBytes)}</div>
+                      </div>
+                      <div class="track-actions">
+                        <button class="sm" data-open-pl="${t.id}" title="Добавить в плейлист">+ Плейлист</button>
+                        <button class="sm danger" data-del-track="${t.id}" title="Удалить">✕</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>`
+      }
+    </div>
+  `;
+}
+
+function renderPlaylistsTab(): string {
+  if (selectedPlaylistId) {
+    const pl = playlists.find((p) => p.id === selectedPlaylistId);
+    if (!pl) {
+      selectedPlaylistId = null;
+      return renderPlaylistsTab();
+    }
+    const plTracks = getPlaylistTracks(pl);
+    return `
+      <div class="page">
+        <div class="action-bar" style="align-items:center">
+          <button id="btn-pl-back" class="sm">← Назад</button>
+          <strong style="font-size:17px;flex:1">${esc(pl.name)} (${plTracks.length})</strong>
+          ${!pl.isSystem ? `<button id="btn-pl-delete" class="sm danger">Удалить</button>` : ''}
+        </div>
+        <div class="action-bar">
+          <button id="btn-pl-play" class="primary" ${plTracks.length === 0 ? 'disabled' : ''}>▶ Играть</button>
+          <button id="btn-pl-shuffle" ${plTracks.length === 0 ? 'disabled' : ''}>🔀 Вперемешку</button>
+        </div>
+        ${
+          plTracks.length === 0
+            ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>«+ Плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
+            : `<div class="track-list">
+                ${plTracks
+                  .map((t, idx) => {
+                    const isCurrent = playerState.currentTrack?.id === t.id;
+                    return `
+                      <div class="track-row ${isCurrent ? 'playing' : ''}">
+                        <div class="cover" data-play-pl-idx="${idx}">${renderCover(t)}</div>
+                        <div class="track-meta" data-play-pl-idx="${idx}">
+                          <div class="track-title">${esc(t.title)}</div>
+                          <div class="track-sub">${esc(t.artist)}</div>
+                        </div>
+                        <div class="track-actions">
+                          <button class="sm" data-rm-from-pl="${t.id}" title="Убрать из плейлиста">Убрать</button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
+    `;
+  }
+
+  return `
+    <div class="page">
+      <div class="input-row">
+        <input id="new-pl-name" class="text-input" type="text" placeholder="Название нового плейлиста..." />
+        <button id="btn-create-pl" class="primary">+ Создать</button>
+      </div>
+      <div class="track-list">
+        ${playlists
+          .map(
+            (pl) => `
+            <div class="pl-card" data-select-pl="${pl.id}">
+              <div>
+                <div style="font-weight:700;font-size:16px">${pl.isSystem ? '❤️ ' : '📂 '}${esc(pl.name)}</div>
+                <div class="track-sub">${pl.trackIds.length} треков</div>
+              </div>
+              <span style="color:var(--muted);font-size:18px">›</span>
+            </div>
+          `
+          )
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderSearchTab(): string {
+  const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
+  const needsRelay = provider.requiresRelay && !sourceConfig.relayUrl.trim();
+
+  return `
+    <div class="page">
+      <div class="input-row">
+        <select id="provider-select" class="text-input">
+          ${providers
+            .map((p) => `<option value="${p.id}" ${p.id === selectedProviderId ? 'selected' : ''}>${esc(p.name)}</option>`)
+            .join('')}
+        </select>
+      </div>
+
+      ${
+        needsRelay
+          ? `<div class="banner">
+              Для поиска по <b>two.imusic.fm</b> из браузера iPhone нужен URL вашего прокси-адаптера (Relay).
+              Укажите его в <b>⚙️ Настройках</b> или выберите источник <b>Internet Archive (без прокси)</b>.
+            </div>`
+          : ''
+      }
+
+      <form id="search-form" class="input-row">
+        <input id="search-input" class="text-input" type="search" placeholder="Исполнитель или название песни..." value="${esc(searchQuery)}" />
+        <button type="submit" class="primary" ${isSearching ? 'disabled' : ''}>${isSearching ? '…' : 'Найти'}</button>
+      </form>
+
+      ${searchError ? `<div class="banner err">${esc(searchError)}</div>` : ''}
+
+      <div class="track-list">
+        ${searchResults
+          .map((c) => {
+            const local = findLocalBySourceId(c.id);
+            const prog = downloadProgressMap.get(c.id);
+            return `
+              <div class="track-row">
+                <div class="cover">${c.coverUrl ? `<img src="${esc(c.coverUrl)}" alt="" loading="lazy" />` : '🎵'}</div>
+                <div class="track-meta">
+                  <div class="track-title">${esc(c.title)}</div>
+                  <div class="track-sub">${esc(c.artist)}${c.durationSec ? ' · ' + formatTime(c.durationSec) : ''} · ${esc(c.sourceName)}</div>
+                </div>
+                <div class="track-actions">
+                  ${
+                    local
+                      ? `<button class="sm ok" data-play-local-id="${local.id}">▶</button>
+                         <button class="sm" data-open-pl="${local.id}">+ Плейлист</button>`
+                      : prog
+                        ? `<button class="sm primary" data-dl-id="${esc(c.id)}" disabled>${esc(prog)}</button>`
+                        : `<button class="sm primary" data-dl-id="${esc(c.id)}">⬇ Скачать</button>`
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderMiniPlayer(): string {
+  const cur = playerState.currentTrack;
+  if (!cur) return '';
+  const pct = playerState.duration > 0 ? Math.min(100, (playerState.currentTime / playerState.duration) * 100) : 0;
+
+  return `
+    <div class="mini-player" id="mini-player">
+      <div class="cover" id="mini-open" style="width:44px;height:44px">${renderCover(cur)}</div>
+      <div class="track-meta" id="mini-open-meta">
+        <div class="track-title">${esc(cur.title)}</div>
+        <div class="track-sub">${esc(cur.artist)}</div>
+      </div>
+      <button class="sm primary" id="mini-play">${playerState.status === 'playing' ? '⏸' : '▶'}</button>
+      <button class="sm" id="mini-next">⏭</button>
+      <div class="mini-progress"><span style="width:${pct}%"></span></div>
+    </div>
+  `;
+}
+
+function renderNowPlayingSheet(): string {
+  if (!showNowPlaying || !playerState.currentTrack) return '';
+  const cur = playerState.currentTrack;
+  const maxDur = playerState.duration > 0 ? playerState.duration : 100;
+  const curVal = Math.min(playerState.currentTime, maxDur);
+  const repeatLabel = playerState.repeat === 'one' ? '🔂 1' : playerState.repeat === 'all' ? '🔁 Все' : '🔁 Выкл';
+
+  return `
+    <div class="overlay" id="np-overlay">
+      <div class="sheet">
+        <div class="sheet-head">
+          <h2>Сейчас играет (Офлайн)</h2>
+          <button class="sm" id="np-close">✕</button>
+        </div>
+        <div class="np-cover">${renderCover(cur, '🎵')}</div>
+        <div style="text-align:center">
+          <div style="font-size:20px;font-weight:700">${esc(cur.title)}</div>
+          <div style="font-size:14px;color:var(--muted);margin-top:3px">${esc(cur.artist)}</div>
+        </div>
+        <div class="scrubber-row">
+          <span>${formatTime(playerState.currentTime)}</span>
+          <input id="np-scrubber" type="range" min="0" max="${maxDur}" step="0.5" value="${curVal}" />
+          <span>${formatTime(playerState.duration)}</span>
+        </div>
+        <div class="np-controls">
+          <button class="sm ${playerState.shuffle ? 'toggle-on' : ''}" id="np-shuffle">🔀</button>
+          <button id="np-prev">⏮</button>
+          <button class="primary big" id="np-play">${playerState.status === 'playing' ? '⏸' : '▶'}</button>
+          <button id="np-next">⏭</button>
+          <button class="sm ${playerState.repeat !== 'off' ? 'toggle-on' : ''}" id="np-repeat">${repeatLabel}</button>
+        </div>
+        <button id="np-add-pl" style="width:100%">+ Добавить в плейлист</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderPlaylistPickerModal(): string {
+  if (!playlistModalTrackId) return '';
+  const track = tracks.find((t) => t.id === playlistModalTrackId);
+  if (!track) return '';
+
+  return `
+    <div class="overlay" id="pl-modal-overlay">
+      <div class="sheet">
+        <div class="sheet-head">
+          <h2>В плейлист: ${esc(track.title)}</h2>
+          <button class="sm" id="pl-modal-close">Готово</button>
+        </div>
+        <div class="input-row">
+          <input id="modal-new-pl" class="text-input" type="text" placeholder="Новый плейлист..." />
+          <button id="modal-create-pl" class="primary">+</button>
+        </div>
+        <div class="track-list">
+          ${playlists
+            .map((pl) => {
+              const checked = pl.trackIds.includes(track.id);
+              return `
+                <div class="check-item ${checked ? 'checked' : ''}" data-toggle-pl="${pl.id}">
+                  <span>${pl.isSystem ? '❤️ ' : '📂 '}${esc(pl.name)} (${pl.trackIds.length})</span>
+                  <strong>${checked ? '✓ В плейлисте' : '+ Добавить'}</strong>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSettingsModal(): string {
+  if (!showSettings) return '';
+  const logText = logs
+    .slice(-40)
+    .reverse()
+    .map((e) => `[${e.timeStr}] [${e.visibility === 'hidden' ? 'BG' : 'FG'}] [${e.category}] ${e.message}`)
+    .join('\n');
+
+  return `
+    <div class="overlay" id="set-overlay">
+      <div class="sheet">
+        <div class="sheet-head">
+          <h2>Настройки и Диагностика</h2>
+          <button class="sm" id="set-close">Закрыть</button>
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;gap:10px">
+          <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay) для two.imusic.fm:</label>
+          <input id="cfg-relay" class="text-input" type="url" placeholder="https://your-worker.workers.dev" value="${esc(sourceConfig.relayUrl)}" />
+          <label style="font-size:13px;color:var(--muted)">Домен-зеркало iMusic:</label>
+          <input id="cfg-origin" class="text-input" type="url" value="${esc(sourceConfig.imusicOrigin)}" />
+          <button id="cfg-save" class="primary">Сохранить настройки</button>
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+          <div>Хранилище OPFS: <b>${quota.opfsSupported ? 'OK' : 'Нет'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <span>Фоновый переход iOS:</span>
+            <button id="set-mode" class="sm">${playerState.transitionMode === 'pre-end' ? 'Pre-end (-0.45s)' : 'Standard (ended)'}</button>
+          </div>
+        </div>
+
+        <div class="log-box">${esc(logText || 'Лог пуст')}</div>
+      </div>
+    </div>
+  `;
 }
 
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
-  const currentTrack = playerState.currentTrack;
-  const maxDur = playerState.duration > 0 ? playerState.duration : 100;
-  const curVal = Math.min(playerState.currentTime, maxDur);
-
-  const logHtml = logs
-    .slice()
-    .reverse()
-    .map((entry) => {
-      const cls =
-        entry.category === 'ERROR'
-          ? 'log-err'
-          : entry.visibility === 'hidden'
-            ? 'log-bg'
-            : entry.category === 'AUDIO'
-              ? 'log-ok'
-              : '';
-      const vis = entry.visibility === 'hidden' ? 'LOCKED/BG' : 'FG';
-      return `<div class="${cls}">[${entry.timeStr}] [${vis}] [${entry.category}] ${escapeHtml(entry.message)}</div>`;
-    })
-    .join('');
+  const titles: Record<TabId, string> = {
+    library: 'Моя музыка',
+    playlists: 'Плейлисты',
+    search: 'Поиск музыки',
+  };
 
   root.innerHTML = `
-    <section class="card">
-      <h1>Offline Audio Spike · Этап 0</h1>
-      <p class="subtitle">Валидация OPFS + фонового переключения треков на iPhone</p>
-      ${
-        !isStandalone
-          ? `<div class="banner-warn" style="margin-top:10px">
-              Открыто во вкладке браузера. Для корректного теста iOS нажмите <b>Поделиться → На экран «Домой»</b> и откройте установленную иконку.
-            </div>`
-          : ''
-      }
-      <div class="badges">
-        <span class="badge ${isStandalone ? 'ok' : 'warn'}">${isStandalone ? 'PWA Standalone' : 'Browser Tab'}</span>
-        <span class="badge ${quota.opfsSupported ? 'ok' : 'err'}">OPFS: ${quota.opfsSupported ? 'OK' : 'НЕТ'}</span>
-        <span class="badge ${quota.persisted ? 'ok' : 'warn'}">Persist: ${quota.persisted ? 'Да' : 'Best-effort'}</span>
-        <span class="badge ${hasAudioSession ? 'ok' : 'warn'}">AudioSession: ${hasAudioSession ? 'OK' : 'Нет'}</span>
-        <span class="badge ${hasMediaSession ? 'ok' : 'err'}">MediaSession: ${hasMediaSession ? 'OK' : 'Нет'}</span>
-        <span class="badge">Диск: ${formatBytes(quota.usageBytes)} / ${formatBytes(quota.quotaBytes)}</span>
-      </div>
-    </section>
+    <header class="topbar">
+      <h1>${titles[activeTab]}</h1>
+      <button class="icon-btn" id="btn-settings" title="Настройки">⚙️</button>
+    </header>
 
-    <section class="card controls-grid">
-      <h2>1. Наполнение OPFS (100% локально)</h2>
-      <div class="btn-row">
-        <button id="btn-gen" class="primary" ${isBusy ? 'disabled' : ''}>
-          ${isBusy ? 'Запись в OPFS…' : '+ 5 тестовых треков (16с)'}
-        </button>
-        <label class="file-label" for="file-input">Импорт MP3/M4A/WAV</label>
-        <input id="file-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac" />
-        <button id="btn-clear" class="danger" ${isBusy || tracks.length === 0 ? 'disabled' : ''}>Очистить</button>
-      </div>
+    ${activeTab === 'library' ? renderLibraryTab() : activeTab === 'playlists' ? renderPlaylistsTab() : renderSearchTab()}
+    ${renderMiniPlayer()}
 
-      <div class="toggle-row" style="margin-top:6px">
-        <span>Режим перехода треков:</span>
-        <div class="segmented">
-          <button id="mode-preend" class="${playerState.transitionMode === 'pre-end' ? 'active' : ''}">Pre-end (-0.45s)</button>
-          <button id="mode-ended" class="${playerState.transitionMode === 'ended' ? 'active' : ''}">Standard (ended)</button>
-        </div>
-      </div>
+    <nav class="tabbar">
+      <button class="tab-btn ${activeTab === 'library' ? 'active' : ''}" data-tab="library">
+        <span class="ico">🎵</span><span>Медиатека</span>
+      </button>
+      <button class="tab-btn ${activeTab === 'playlists' ? 'active' : ''}" data-tab="playlists">
+        <span class="ico">📂</span><span>Плейлисты</span>
+      </button>
+      <button class="tab-btn ${activeTab === 'search' ? 'active' : ''}" data-tab="search">
+        <span class="ico">🔍</span><span>Поиск</span>
+      </button>
+    </nav>
 
-      <div class="toggle-row">
-        <span>navigator.audioSession = "playback":</span>
-        <div class="segmented">
-          <button id="as-on" class="${playerState.audioSessionEnabled ? 'active' : ''}">Вкл</button>
-          <button id="as-off" class="${!playerState.audioSessionEnabled ? 'active' : ''}">Выкл</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="card player-now">
-      <h2>2. Плеер (${tracks.length} в очереди)</h2>
-      <div class="now-title">${currentTrack ? escapeHtml(currentTrack.title) : 'Выберите или сгенерируйте треки'}</div>
-      <div class="now-meta">
-        ${
-          currentTrack
-            ? `#${playerState.currentIndex + 1}/${tracks.length} · ${escapeHtml(currentTrack.mimeType)} · ${formatBytes(currentTrack.sizeBytes)} · статус: <b>${playerState.status}</b>`
-            : 'Воспроизведение идёт строго из OPFS (можно включить Авиарежим)'
-        }
-      </div>
-      ${playerState.errorMessage ? `<div class="banner-warn">${escapeHtml(playerState.errorMessage)}</div>` : ''}
-
-      <div class="scrubber-row">
-        <span>${formatTime(playerState.currentTime)}</span>
-        <input id="scrubber" type="range" min="0" max="${maxDur}" step="0.2" value="${curVal}" ${!currentTrack ? 'disabled' : ''} />
-        <span>${formatTime(playerState.duration)}</span>
-      </div>
-
-      <div class="transport">
-        <button id="btn-prev" ${tracks.length === 0 ? 'disabled' : ''}>⏮ Пред</button>
-        <button id="btn-play" class="primary" ${tracks.length === 0 ? 'disabled' : ''}>
-          ${playerState.status === 'playing' ? '⏸ Пауза' : '▶ Играть'}
-        </button>
-        <button id="btn-next" ${tracks.length === 0 ? 'disabled' : ''}>След ⏭</button>
-      </div>
-
-      <div class="track-list">
-        ${tracks
-          .map(
-            (t, idx) => `
-          <div class="track-item ${idx === playerState.currentIndex ? 'active' : ''}" data-idx="${idx}">
-            <div class="track-info">
-              <div class="track-name">${idx + 1}. ${escapeHtml(t.title)}</div>
-              <div class="track-sub">${escapeHtml(t.fileName)} · ${formatBytes(t.sizeBytes)}</div>
-            </div>
-            <span class="badge">${idx === playerState.currentIndex && playerState.status === 'playing' ? '▶' : 'OPFS'}</span>
-          </div>
-        `
-          )
-          .join('')}
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="toggle-row" style="margin-bottom:8px">
-        <h2 style="margin:0">3. Диагностический лог (голубой = экран заблокирован)</h2>
-        <div class="btn-row">
-          <button id="btn-copy-log" style="padding:5px 9px;font-size:12px">Копировать</button>
-          <button id="btn-clear-log" style="padding:5px 9px;font-size:12px">Сброс</button>
-        </div>
-      </div>
-      <div class="log-box">${logHtml || 'Лог пуст'}</div>
-    </section>
+    ${renderNowPlayingSheet()}
+    ${renderPlaylistPickerModal()}
+    ${renderSettingsModal()}
   `;
 
-  document.getElementById('btn-gen')?.addEventListener('click', () => void handleGenerateSynthetic());
-  document.getElementById('btn-clear')?.addEventListener('click', () => void handleClearAll());
-  document.getElementById('file-input')?.addEventListener('change', (e) => {
+  bindDomEvents();
+}
+
+function bindDomEvents(): void {
+  document.getElementById('btn-settings')?.addEventListener('click', () => {
+    showSettings = true;
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeTab = btn.dataset.tab as TabId;
+      selectedPlaylistId = null;
+      render();
+    });
+  });
+
+  // Library events
+  document.getElementById('btn-play-all')?.addEventListener('click', () => {
+    const q = libraryFilter.trim().toLowerCase();
+    const list = q ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)) : tracks;
+    void engine.playTracks(list, 0, false);
+  });
+
+  document.getElementById('btn-shuffle-all')?.addEventListener('click', () => {
+    const q = libraryFilter.trim().toLowerCase();
+    const list = q ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)) : tracks;
+    void engine.playTracks(list, Math.floor(Math.random() * list.length), true);
+  });
+
+  document.getElementById('import-files-input')?.addEventListener('change', (e) => {
     const input = e.target as HTMLInputElement;
     void handleImportFiles(input.files);
     input.value = '';
   });
 
-  document.getElementById('mode-preend')?.addEventListener('click', () => engine.setTransitionMode('pre-end'));
-  document.getElementById('mode-ended')?.addEventListener('click', () => engine.setTransitionMode('ended'));
-  document.getElementById('as-on')?.addEventListener('click', () => engine.setAudioSessionEnabled(true));
-  document.getElementById('as-off')?.addEventListener('click', () => engine.setAudioSessionEnabled(false));
-
-  document.getElementById('btn-prev')?.addEventListener('click', () => void engine.previous('ui'));
-  document.getElementById('btn-play')?.addEventListener('click', () => void engine.togglePlayPause());
-  document.getElementById('btn-next')?.addEventListener('click', () => void engine.next('ui'));
-
-  document.getElementById('scrubber')?.addEventListener('input', (e) => {
-    const val = Number((e.target as HTMLInputElement).value);
-    engine.seekTo(val);
-  });
-
-  document.querySelectorAll<HTMLElement>('.track-item').forEach((el) => {
-    el.addEventListener('click', () => {
-      const idx = Number(el.dataset.idx);
-      if (Number.isInteger(idx)) {
-        void engine.playIndex(idx, 'track-list');
-      }
-    });
-  });
-
-  document.getElementById('btn-copy-log')?.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(diagLog.exportText());
-      diagLog.log('SYSTEM', 'Лог скопирован в буфер обмена');
-    } catch {
-      diagLog.log('ERROR', 'Не удалось скопировать лог автоматически');
+  document.getElementById('lib-filter')?.addEventListener('input', (e) => {
+    libraryFilter = (e.target as HTMLInputElement).value;
+    render();
+    const el = document.getElementById('lib-filter') as HTMLInputElement | null;
+    if (el) {
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
     }
   });
 
-  document.getElementById('btn-clear-log')?.addEventListener('click', () => diagLog.clear());
+  document.querySelectorAll<HTMLElement>('[data-play-lib]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const idx = Number(el.dataset.playLib);
+      const q = libraryFilter.trim().toLowerCase();
+      const list = q ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)) : tracks;
+      void engine.playTracks(list, idx, false);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-del-track]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const id = el.dataset.delTrack;
+      if (!id) return;
+      if (playerState.currentTrack?.id === id) engine.stop();
+      await storage.deleteTrack(id);
+      await refreshLibrary();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-open-pl]').forEach((el) => {
+    el.addEventListener('click', () => {
+      playlistModalTrackId = el.dataset.openPl || null;
+      render();
+    });
+  });
+
+  // Playlists events
+  document.getElementById('btn-create-pl')?.addEventListener('click', async () => {
+    const input = document.getElementById('new-pl-name') as HTMLInputElement | null;
+    const name = input?.value.trim();
+    if (!name) return;
+    await storage.createPlaylist(name);
+    await refreshLibrary();
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-select-pl]').forEach((el) => {
+    el.addEventListener('click', () => {
+      selectedPlaylistId = el.dataset.selectPl || null;
+      render();
+    });
+  });
+
+  document.getElementById('btn-pl-back')?.addEventListener('click', () => {
+    selectedPlaylistId = null;
+    render();
+  });
+
+  document.getElementById('btn-pl-delete')?.addEventListener('click', async () => {
+    if (!selectedPlaylistId) return;
+    await storage.deletePlaylist(selectedPlaylistId);
+    selectedPlaylistId = null;
+    await refreshLibrary();
+  });
+
+  document.getElementById('btn-pl-play')?.addEventListener('click', () => {
+    const pl = playlists.find((p) => p.id === selectedPlaylistId);
+    if (!pl) return;
+    void engine.playTracks(getPlaylistTracks(pl), 0, false);
+  });
+
+  document.getElementById('btn-pl-shuffle')?.addEventListener('click', () => {
+    const pl = playlists.find((p) => p.id === selectedPlaylistId);
+    if (!pl) return;
+    const list = getPlaylistTracks(pl);
+    void engine.playTracks(list, Math.floor(Math.random() * list.length), true);
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-play-pl-idx]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const pl = playlists.find((p) => p.id === selectedPlaylistId);
+      if (!pl) return;
+      void engine.playTracks(getPlaylistTracks(pl), Number(el.dataset.playPlIdx), false);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-rm-from-pl]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      if (!selectedPlaylistId || !el.dataset.rmFromPl) return;
+      await storage.toggleTrackInPlaylist(selectedPlaylistId, el.dataset.rmFromPl);
+      await refreshLibrary();
+    });
+  });
+
+  // Search events
+  document.getElementById('provider-select')?.addEventListener('change', (e) => {
+    selectedProviderId = (e.target as HTMLSelectElement).value;
+    searchResults = [];
+    searchError = null;
+    render();
+  });
+
+  document.getElementById('search-input')?.addEventListener('input', (e) => {
+    searchQuery = (e.target as HTMLInputElement).value;
+  });
+
+  document.getElementById('search-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void handleSearch();
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-dl-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.dlId;
+      const cand = searchResults.find((c) => c.id === id);
+      if (cand) void handleDownloadCandidate(cand);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-play-local-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.playLocalId;
+      const idx = tracks.findIndex((t) => t.id === id);
+      if (idx >= 0) void engine.playTracks(tracks, idx, false);
+    });
+  });
+
+  // Mini player
+  document.getElementById('mini-open')?.addEventListener('click', () => {
+    showNowPlaying = true;
+    render();
+  });
+  document.getElementById('mini-open-meta')?.addEventListener('click', () => {
+    showNowPlaying = true;
+    render();
+  });
+  document.getElementById('mini-play')?.addEventListener('click', () => void engine.togglePlayPause());
+  document.getElementById('mini-next')?.addEventListener('click', () => void engine.next('mini-next'));
+
+  // Now Playing sheet
+  document.getElementById('np-close')?.addEventListener('click', () => {
+    showNowPlaying = false;
+    render();
+  });
+  document.getElementById('np-overlay')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) {
+      showNowPlaying = false;
+      render();
+    }
+  });
+  document.getElementById('np-scrubber')?.addEventListener('input', (e) => {
+    engine.seekTo(Number((e.target as HTMLInputElement).value));
+  });
+  document.getElementById('np-shuffle')?.addEventListener('click', () => engine.setShuffle(!playerState.shuffle));
+  document.getElementById('np-prev')?.addEventListener('click', () => void engine.previous('np'));
+  document.getElementById('np-play')?.addEventListener('click', () => void engine.togglePlayPause());
+  document.getElementById('np-next')?.addEventListener('click', () => void engine.next('np'));
+  document.getElementById('np-repeat')?.addEventListener('click', () => engine.cycleRepeat());
+  document.getElementById('np-add-pl')?.addEventListener('click', () => {
+    if (playerState.currentTrack) {
+      playlistModalTrackId = playerState.currentTrack.id;
+      render();
+    }
+  });
+
+  // Playlist picker modal
+  document.getElementById('pl-modal-close')?.addEventListener('click', () => {
+    playlistModalTrackId = null;
+    render();
+  });
+  document.getElementById('pl-modal-overlay')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) {
+      playlistModalTrackId = null;
+      render();
+    }
+  });
+  document.getElementById('modal-create-pl')?.addEventListener('click', async () => {
+    const input = document.getElementById('modal-new-pl') as HTMLInputElement | null;
+    const name = input?.value.trim();
+    if (!name || !playlistModalTrackId) return;
+    const pl = await storage.createPlaylist(name);
+    await storage.toggleTrackInPlaylist(pl.id, playlistModalTrackId);
+    await refreshLibrary();
+  });
+  document.querySelectorAll<HTMLElement>('[data-toggle-pl]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const plId = el.dataset.togglePl;
+      if (!plId || !playlistModalTrackId) return;
+      await storage.toggleTrackInPlaylist(plId, playlistModalTrackId);
+      await refreshLibrary();
+    });
+  });
+
+  // Settings modal
+  document.getElementById('set-close')?.addEventListener('click', () => {
+    showSettings = false;
+    render();
+  });
+  document.getElementById('set-overlay')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) {
+      showSettings = false;
+      render();
+    }
+  });
+  document.getElementById('cfg-save')?.addEventListener('click', () => {
+    const relay = (document.getElementById('cfg-relay') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || '';
+    const origin = (document.getElementById('cfg-origin') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || 'https://two.imusic.fm';
+    sourceConfig = { relayUrl: relay, imusicOrigin: origin };
+    saveConfig(sourceConfig);
+    showSettings = false;
+    render();
+  });
+  document.getElementById('set-mode')?.addEventListener('click', () => {
+    engine.setTransitionMode(playerState.transitionMode === 'pre-end' ? 'ended' : 'pre-end');
+  });
 }
 
 engine.subscribe((state) => {
   playerState = state;
+  // Не перерисовываем целиком во время ввода текста в поиске/фильтре, обновляем только прогресс-бар
+  const activeEl = document.activeElement;
+  if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT')) {
+    const miniBar = document.querySelector<HTMLElement>('.mini-progress > span');
+    if (miniBar && state.duration > 0) {
+      miniBar.style.width = `${Math.min(100, (state.currentTime / state.duration) * 100)}%`;
+    }
+    return;
+  }
   render();
 });
 
 diagLog.subscribe((entries) => {
   logs = entries;
-  render();
+  if (showSettings) render();
 });
 
 async function bootstrap(): Promise<void> {
-  diagLog.log('SYSTEM', `Старт Spike | standalone=${isStandalone} | UA=${navigator.userAgent.slice(0, 75)}`);
   quota = await storage.init();
-  await refreshLibrary();
+  await refreshLibrary(true);
+  if (tracks.length > 0) {
+    activeTab = 'library';
+    render();
+  }
 }
 
 void bootstrap();

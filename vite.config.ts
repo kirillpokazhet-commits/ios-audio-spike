@@ -8,9 +8,9 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['icon-192.svg', 'icon-512.svg', 'apple-touch-icon.png'],
       manifest: {
-        name: 'Offline Audio Spike',
-        short_name: 'AudioSpike',
-        description: 'Phase 0 iOS Offline-First Audio & OPFS Validation Spike',
+        name: 'Моя Музыка (Offline)',
+        short_name: 'Моя Музыка',
+        description: 'Персональное Offline-first музыкальное приложение для iPhone',
         theme_color: '#0b0b0f',
         background_color: '#0b0b0f',
         display: 'standalone',

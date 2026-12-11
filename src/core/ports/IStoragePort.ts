@@ -1,16 +1,24 @@
-import type { LocalTrack, StorageQuotaInfo } from '../types';
+import type { LocalTrack, Playlist, StorageQuotaInfo } from '../types';
 
-/**
- * Порт локального хранилища (Hexagonal Architecture).
- * В PWA реализуется через OPFS + IndexedDB (Dexie).
- * При переходе на Native (Capacitor) заменяется на Capacitor Filesystem без изменения ядра и UI.
- */
 export interface IStoragePort {
   init(): Promise<StorageQuotaInfo>;
   getQuotaInfo(): Promise<StorageQuotaInfo>;
+
+  // Tracks
   listTracks(): Promise<LocalTrack[]>;
-  saveAudioFile(file: File | Blob, meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'>): Promise<LocalTrack>;
+  saveAudioFile(
+    file: File | Blob,
+    meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'>,
+    coverBlob?: Blob | null
+  ): Promise<LocalTrack>;
   getTrackPlayableFile(track: LocalTrack): Promise<File>;
+  getTrackCoverUrl(track: LocalTrack): Promise<string | null>;
   deleteTrack(trackId: string): Promise<void>;
   clearAll(): Promise<void>;
+
+  // Playlists
+  listPlaylists(): Promise<Playlist[]>;
+  createPlaylist(name: string): Promise<Playlist>;
+  deletePlaylist(playlistId: string): Promise<void>;
+  toggleTrackInPlaylist(playlistId: string, trackId: string): Promise<Playlist | null>;
 }
