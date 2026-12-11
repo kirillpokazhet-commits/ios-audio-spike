@@ -36,6 +36,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
   private currentObjectUrl: string | null = null;
   private preloadedNext: { index: number; trackId: string; objectUrl: string } | null = null;
+  private preloadVersion = 0;
   private isTransitioning = false;
   private lastPositionSyncTs = 0;
 
@@ -226,8 +227,14 @@ export class Html5AudioEngine implements IAudioEnginePort {
     }
   }
 
+  private clearPreload(): void {
+    this.preloadVersion++;
+    if (this.preloadedNext) URL.revokeObjectURL(this.preloadedNext.objectUrl);
+    this.preloadedNext = null;
+  }
+
   private async preloadNextTrack(): Promise<void> {
-    if (this.activeQueue.length <= 1 || this.currentIndex < 0) return;
+    if (this.activeQueue.length <= 1 || this.currentIndex < 0) return this.clearPreload();
     const nextIdx = (this.currentIndex + 1) % this.activeQueue.length;
     const nextTrack = this.activeQueue[nextIdx];
     if (!nextTrack) return;
@@ -236,13 +243,12 @@ export class Html5AudioEngine implements IAudioEnginePort {
       return;
     }
 
-    if (this.preloadedNext) {
-      URL.revokeObjectURL(this.preloadedNext.objectUrl);
-      this.preloadedNext = null;
-    }
-
+    this.clearPreload();
+    const version = this.preloadVersion;
     try {
       const file = await this.storage.getTrackPlayableFile(nextTrack);
+      // Очередь могла измениться, пока OPFS читал файл.
+      if (version !== this.preloadVersion) return;
       const objectUrl = URL.createObjectURL(file);
       this.preloadedNext = { index: nextIdx, trackId: nextTrack.id, objectUrl };
     } catch {
@@ -257,7 +263,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
   setQueue(tracks: LocalTrack[], startIndex?: number): void {
     const currentTrackId = this.activeQueue[this.currentIndex]?.id;
-    this.originalQueue = [...tracks];
+    // Каждому вхождению соответствует отдельный объект в обоих порядках.
+    this.originalQueue = tracks.map((track) => ({ ...track }));
     if (this.shuffle) {
       const keep = currentTrackId ? this.originalQueue.find((t) => t.id === currentTrackId) : undefined;
       this.activeQueue = shuffleArray(this.originalQueue, keep);
@@ -273,23 +280,49 @@ export class Html5AudioEngine implements IAudioEnginePort {
       this.currentIndex = -1;
     }
 
-    if (this.preloadedNext) {
-      URL.revokeObjectURL(this.preloadedNext.objectUrl);
-      this.preloadedNext = null;
-    }
-    if (this.currentIndex >= 0) {
-      void this.preloadNextTrack();
-    }
+    this.clearPreload();
+    this.queueChanged();
+  }
+
+  private queueChanged(): void {
+    void this.preloadNextTrack();
     this.notify();
+  }
+
+  playNext(track: LocalTrack): void {
+    const entry = { ...track };
+    const current = this.activeQueue[this.currentIndex];
+    this.activeQueue.splice(this.currentIndex + 1, 0, entry);
+    this.originalQueue.splice(this.originalQueue.indexOf(current) + 1, 0, entry);
+    this.queueChanged();
+  }
+
+  addToQueueEnd(track: LocalTrack): void {
+    const entry = { ...track };
+    this.activeQueue.push(entry);
+    this.originalQueue.push(entry);
+    this.queueChanged();
+  }
+
+  getQueue(): LocalTrack[] {
+    return this.activeQueue.map((track) => ({ ...track }));
+  }
+
+  removeFromQueue(index: number): void {
+    if (!Number.isInteger(index) || index < 0 || index >= this.activeQueue.length || index === this.currentIndex) return;
+    const [entry] = this.activeQueue.splice(index, 1);
+    this.originalQueue.splice(this.originalQueue.indexOf(entry), 1);
+    if (index < this.currentIndex) this.currentIndex--;
+    this.queueChanged();
   }
 
   async playTracks(tracks: LocalTrack[], startIndex = 0, shuffle = false): Promise<void> {
     if (tracks.length === 0) return;
     this.shuffle = shuffle;
-    this.originalQueue = [...tracks];
+    this.originalQueue = tracks.map((track) => ({ ...track }));
 
     if (shuffle) {
-      const chosen = startIndex >= 0 && startIndex < tracks.length ? tracks[startIndex] : undefined;
+      const chosen = this.originalQueue[startIndex];
       this.activeQueue = shuffleArray(this.originalQueue, chosen);
       await this.playIndex(0, 'play-shuffle');
     } else {
@@ -307,14 +340,9 @@ export class Html5AudioEngine implements IAudioEnginePort {
       this.currentIndex = current ? 0 : -1;
     } else {
       this.activeQueue = [...this.originalQueue];
-      this.currentIndex = current ? this.activeQueue.findIndex((t) => t.id === current.id) : -1;
+      this.currentIndex = this.activeQueue.indexOf(current);
     }
-    if (this.preloadedNext) {
-      URL.revokeObjectURL(this.preloadedNext.objectUrl);
-      this.preloadedNext = null;
-    }
-    void this.preloadNextTrack();
-    this.notify();
+    this.queueChanged();
   }
 
   cycleRepeat(): void {
@@ -346,6 +374,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     const track = this.activeQueue[index];
     const startMs = performance.now();
 
+    this.preloadVersion++;
     this.isTransitioning = true;
     this.status = 'loading';
     this.errorMessage = null;
@@ -445,10 +474,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.audio.load();
     this.revokeDelayed(this.currentObjectUrl);
     this.currentObjectUrl = null;
-    if (this.preloadedNext) {
-      URL.revokeObjectURL(this.preloadedNext.objectUrl);
-      this.preloadedNext = null;
-    }
+    this.clearPreload();
     this.currentIndex = -1;
     this.status = 'idle';
     this.updateMediaPlaybackState('none');
