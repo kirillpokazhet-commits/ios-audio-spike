@@ -504,10 +504,40 @@ function getPlaylistTracks(pl: Playlist): LocalTrack[] {
   return pl.trackIds.map((id) => map.get(id)).filter((t): t is LocalTrack => Boolean(t));
 }
 
-function renderCover(track: LocalTrack | null, fallbackEmoji = '🎵'): string {
-  if (!track) return fallbackEmoji;
+const icons = {
+  note: '<path fill="currentColor" stroke="none" d="M20 2.9c0-.9-.6-1.3-1.5-1.1L7.7 4c-.8.2-1.2.6-1.2 1.5v10.1l-2.7.6C.1 17 .6 22.4 5 21.7c2.4-.4 3.2-1.8 3.2-4.1V9l10.1-2.1v6.6l-2.7.6c-3.8.9-3.1 6.3 1.2 5.5 2.4-.4 3.2-1.8 3.2-4.1Z"/>',
+  folder: '<path d="M2 7V5.8C2 4.8 2.8 4 3.8 4H9l2.5 2.5h8.7c1 0 1.8.8 1.8 1.8v9.9c0 1-.8 1.8-1.8 1.8H3.8c-1 0-1.8-.8-1.8-1.8ZM2 9.5h20"/>',
+  search: '<circle cx="10.3" cy="10.3" r="7.6"/><path d="m16 16 5.5 5.5"/>',
+  settings: '<path d="m9.9 2-.6 2.4-1.6.7-2.2-1.2-2.6 3 1.3 2.2-.6 1.5-2 .7v3.1l2.4.7.7 1.5-1 2 2.8 2.4 2.2-1.3 1.4.5.7 2h3.1l.7-2.3 1.6-.7 2 1.1 2.6-2.8-1.2-2.1.6-1.6 2.2-.7V9.8L20 9.1l-.7-1.5 1-2-2.8-2.3-2.2 1.3-1.5-.5-.7-2.1Z"/><circle cx="12" cy="12" r="3.5"/>',
+  play: '<path fill="currentColor" stroke="none" d="M5 4.4c0-1.8 1.4-2.5 2.9-1.6l12.4 7.6c1.3.8 1.3 2.4 0 3.2L7.9 21.2C6.4 22.1 5 21.4 5 19.6Z"/>',
+  pause: '<g fill="currentColor" stroke="none"><rect x="4.5" y="3" width="5.5" height="18" rx="1.4"/><rect x="14" y="3" width="5.5" height="18" rx="1.4"/></g>',
+  stop: '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/>',
+  next: '<path fill="currentColor" stroke="none" d="M1 5.8Q1 4 2.7 5l8.1 5.5V5.8q0-1.8 1.7-.8l10 6.1q1.4.9 0 1.8l-10 6.1q-1.7 1-1.7-.8v-4.7L2.7 19Q1 20 1 18.2Z"/>',
+  shuffle: '<path d="M2 6h2.5c7.5 0 7.5 12 15 12H22m-3-3 3 3-3 3M2 18h2.5c2.5 0 4-1.3 5.5-3.3m4-5.4C15.5 7.3 17 6 19.5 6H22m-3-3 3 3-3 3"/>',
+  repeat: '<path d="M3 11v-1a5 5 0 0 1 5-5h12m-3-3 3 3-3 3m4 5v1a5 5 0 0 1-5 5H4m3 3-3-3 3-3"/>',
+  download: '<path d="M12 2v13m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>',
+  share: '<path d="M12 15V2M8 6l4-4 4 4M7 9H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2h-2"/>',
+  plus: '<path d="M12 4v16M4 12h16"/>',
+  addPlaylist: '<path d="M3 5h15M3 11h9M3 17h6m8-5v9m-4.5-4.5h9"/>',
+  close: '<path d="m5 5 14 14M5 19 19 5"/>',
+  trash: '<path d="M3 6h18M9 5V3h6v2M5 6l1 14q.1 1.5 1.8 1.5h8.4q1.7 0 1.8-1.5l1-14M10 10v7m4-7v7"/>',
+  back: '<path d="m15.5 4-8 8 8 8"/>',
+  heart: '<path fill="currentColor" d="M12 21C9 18.5 2 14 2 8.6 2 3 8.5 1 12 6c3.5-5 10-3 10 2.6C22 14 15 18.5 12 21Z"/>',
+  globe: '<circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/>',
+  loading: '<path d="M21 12a9 9 0 1 1-9-9"/>',
+  check: '<path d="m3.5 12 5.5 5.5L20.5 6"/>',
+  archive: '<rect x="2" y="3" width="20" height="5" rx="1.3"/><path d="M4 8v11q0 2 2 2h12q2 0 2-2V8m-11 4h6"/>',
+  document: '<path d="M14 2H6q-2 0-2 2v16q0 2 2 2h12q2 0 2-2V8Zm0 0v6h6M8 13h8m-8 4h6"/>',
+};
+
+function icon(name: keyof typeof icons): string {
+  return `<svg class="icon icon-${name}" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
+}
+
+function renderCover(track: LocalTrack | null): string {
+  if (!track) return icon('note');
   const url = coverUrls.get(track.id);
-  return url ? `<img src="${url}" alt="" />` : fallbackEmoji;
+  return url ? `<img src="${url}" alt="" />` : icon('note');
 }
 
 function renderLibraryTab(): string {
@@ -519,29 +549,33 @@ function renderLibraryTab(): string {
   return `
     <div class="page">
       <button id="btn-home-open-search" class="home-search-btn" type="button">
-        <span>🔍</span>
+        ${icon('search')}
         <span>Найти и скачать музыку...</span>
       </button>
 
       <div class="action-bar">
-        <button id="btn-play-all" class="primary" ${visible.length === 0 ? 'disabled' : ''}>▶ Слушать всё</button>
-        <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>🔀 Вперемешку</button>
-        <label class="file-btn" for="import-files-input">+ Файлы</label>
-        <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac" />
+        <button id="btn-play-all" class="primary" ${visible.length === 0 ? 'disabled' : ''}>${icon('play')} Слушать всё</button>
+        <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
       </div>
 
-      ${
-        tracks.length > 0
-          ? `<input id="lib-filter" class="text-input" type="search" placeholder="Фильтр по скачанным (${tracks.length})..." value="${esc(libraryFilter)}" />`
-          : ''
-      }
+      <div class="input-row library-tools">
+        ${
+          tracks.length > 0
+            ? `<input id="lib-filter" class="text-input" type="search" placeholder="Фильтр по скачанным (${tracks.length})..." value="${esc(libraryFilter)}" />`
+            : ''
+        }
+        <label class="file-btn" for="import-files-input">${icon('plus')} Файлы</label>
+        <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac" />
+      </div>
 
       ${
         visible.length === 0
           ? `<div class="empty-state">
               ${
                 tracks.length === 0
-                  ? 'Пока нет скачанных песен.<br/>Откройте вкладку <b>«Поиск»</b>, найдите любимый трек и нажмите <b>«Скачать»</b> — он сразу появится здесь и будет играть без интернета.'
+                  ? `<div class="album-art" aria-hidden="true"><span>${icon('note')}</span></div>
+                     <h2>Пока нет скачанных песен</h2>
+                     Откройте вкладку <b>«Поиск»</b>, найдите любимый трек и нажмите <b>«Скачать»</b> — он сразу появится здесь и будет играть без интернета.`
                   : 'По фильтру ничего не найдено.'
               }
             </div>`
@@ -557,9 +591,9 @@ function renderLibraryTab(): string {
                         <div class="track-sub">${esc(t.artist)} · ${t.durationSec ? formatTime(t.durationSec) + ' · ' : ''}${formatBytes(t.sizeBytes)}</div>
                       </div>
                       <div class="track-actions">
-                        <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться">📤</button>
-                        <button class="sm" data-open-pl="${t.id}" title="Добавить в плейлист">+ Плейлист</button>
-                        <button class="sm danger" data-del-track="${t.id}" title="Удалить">✕</button>
+                        <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться" aria-label="Поделиться">${icon('share')}</button>
+                        <button class="sm" data-open-pl="${t.id}" title="Добавить в плейлист" aria-label="Добавить в плейлист">${icon('addPlaylist')}</button>
+                        <button class="sm danger" data-del-track="${t.id}" title="Удалить" aria-label="Удалить трек">${icon('trash')}</button>
                       </div>
                     </div>
                   `;
@@ -582,17 +616,17 @@ function renderPlaylistsTab(): string {
     return `
       <div class="page">
         <div class="action-bar" style="align-items:center">
-          <button id="btn-pl-back" class="sm">← Назад</button>
+          <button id="btn-pl-back" class="sm">${icon('back')} Назад</button>
           <strong style="font-size:17px;flex:1">${esc(pl.name)} (${plTracks.length})</strong>
           ${!pl.isSystem ? `<button id="btn-pl-delete" class="sm danger">Удалить</button>` : ''}
         </div>
         <div class="action-bar">
-          <button id="btn-pl-play" class="primary" ${plTracks.length === 0 ? 'disabled' : ''}>▶ Играть</button>
-          <button id="btn-pl-shuffle" ${plTracks.length === 0 ? 'disabled' : ''}>🔀 Вперемешку</button>
+          <button id="btn-pl-play" class="primary" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('play')} Играть</button>
+          <button id="btn-pl-shuffle" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
         </div>
         ${
           plTracks.length === 0
-            ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>«+ Плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
+            ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>${icon('addPlaylist')} «Добавить в плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
             : `<div class="track-list">
                 ${plTracks
                   .map((t, idx) => {
@@ -605,7 +639,7 @@ function renderPlaylistsTab(): string {
                           <div class="track-sub">${esc(t.artist)}</div>
                         </div>
                         <div class="track-actions">
-                          <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться">📤</button>
+                          <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться" aria-label="Поделиться">${icon('share')}</button>
                           <button class="sm" data-rm-from-pl="${t.id}" title="Убрать из плейлиста">Убрать</button>
                         </div>
                       </div>
@@ -622,18 +656,19 @@ function renderPlaylistsTab(): string {
     <div class="page">
       <div class="input-row">
         <input id="new-pl-name" class="text-input" type="text" placeholder="Название нового плейлиста..." />
-        <button id="btn-create-pl" class="primary">+ Создать</button>
+        <button id="btn-create-pl" class="primary">${icon('plus')} Создать</button>
       </div>
       <div class="track-list">
         ${playlists
           .map(
             (pl) => `
             <div class="pl-card" data-select-pl="${pl.id}">
+              <span class="pl-art ${pl.isSystem ? 'favorites' : ''}">${icon(pl.isSystem ? 'heart' : 'folder')}</span>
               <div>
-                <div style="font-weight:700;font-size:16px">${pl.isSystem ? '❤️ ' : '📂 '}${esc(pl.name)}</div>
+                <div class="track-title">${esc(pl.name)}</div>
                 <div class="track-sub">${pl.trackIds.length} треков</div>
               </div>
-              <span style="color:var(--muted);font-size:18px">›</span>
+              ${icon('back')}
             </div>
           `
           )
@@ -649,26 +684,28 @@ function renderSearchTab(): string {
 
   return `
     <div class="page">
-      <div class="input-row">
-        <select id="provider-select" class="text-input">
-          <option value="all" ${selectedProviderId === 'all' ? 'selected' : ''}>🌐 Все источники (без дублей)</option>
+      <div class="input-row provider-row">
+        ${icon('globe')}
+        <select id="provider-select" class="text-input" aria-label="Источник музыки">
+          <option value="all" ${selectedProviderId === 'all' ? 'selected' : ''}>Все источники (без дублей)</option>
           ${providers
             .map((p) => `<option value="${p.id}" ${p.id === selectedProviderId ? 'selected' : ''}>${esc(p.name)}</option>`)
             .join('')}
         </select>
+        ${icon('back')}
       </div>
 
       ${
         needsRelay
           ? `<div class="banner">
-              Без Relay URL работают только <b>Audius</b> и <b>Internet Archive</b>. Для <b>two.imusic.fm</b>, <b>YouTube Music</b> и <b>Muzonov</b> укажите Relay URL в <b>⚙️ Настройках</b>.
+              Без Relay URL работают только <b>Audius</b> и <b>Internet Archive</b>. Для <b>two.imusic.fm</b>, <b>YouTube Music</b> и <b>Muzonov</b> укажите Relay URL в <b>${icon('settings')} Настройках</b>.
             </div>`
           : ''
       }
 
       <form id="search-form" class="input-row">
         <input id="search-input" class="text-input" type="search" placeholder="Исполнитель или название песни..." value="${esc(searchQuery)}" />
-        <button type="submit" class="primary" ${isSearching ? 'disabled' : ''}>${isSearching ? '…' : 'Найти'}</button>
+        <button type="submit" class="primary" aria-label="${isSearching ? 'Поиск' : 'Найти'}" ${isSearching ? 'disabled' : ''}>${isSearching ? icon('loading') : 'Найти'}</button>
       </form>
 
       ${searchError ? `<div class="banner err">${esc(searchError)}</div>` : ''}
@@ -679,10 +716,10 @@ function renderSearchTab(): string {
             const local = findLocalBySourceId(c.id);
             const prog = downloadProgressMap.get(c.id);
             const isPreviewing = previewCandidateId === c.id;
-            const previewBtnText = isPreviewing ? (previewState === 'loading' ? '⏳' : '⏹') : '▶';
+            const previewIcon = icon(isPreviewing ? (previewState === 'loading' ? 'loading' : 'stop') : 'play');
             return `
               <div class="track-row ${isPreviewing ? 'playing' : ''}">
-                <div class="cover">${c.coverUrl ? `<img src="${esc(c.coverUrl)}" alt="" loading="lazy" />` : '🎵'}</div>
+                <div class="cover">${c.coverUrl ? `<img src="${esc(c.coverUrl)}" alt="" loading="lazy" />` : icon('note')}</div>
                 <div class="track-meta">
                   <div class="track-title">${esc(c.title)}</div>
                   <div class="track-sub">${esc(c.artist)}${c.durationSec ? ' · ' + formatTime(c.durationSec) : ''} · ${esc(c.sourceName)}</div>
@@ -690,13 +727,13 @@ function renderSearchTab(): string {
                 <div class="track-actions">
                   ${
                     local
-                      ? `<button class="sm ok" data-play-local-id="${local.id}">▶</button>
-                         <button class="sm" data-open-pl="${local.id}">+ Плейлист</button>`
-                      : `<button class="sm ${isPreviewing ? 'ok' : ''}" data-preview-id="${esc(c.id)}" title="Прослушать до скачивания">${previewBtnText}</button>
+                      ? `<button class="sm ok" data-play-local-id="${local.id}" aria-label="Воспроизвести">${icon('play')}</button>
+                         <button class="sm" data-open-pl="${local.id}" aria-label="Добавить в плейлист">${icon('addPlaylist')}</button>`
+                      : `<button class="sm ${isPreviewing ? 'ok' : ''}" data-preview-id="${esc(c.id)}" title="Прослушать до скачивания" aria-label="${isPreviewing ? 'Остановить превью' : 'Прослушать до скачивания'}">${previewIcon}</button>
                          ${
                            prog
                              ? `<button class="sm primary" data-dl-id="${esc(c.id)}" disabled>${esc(prog)}</button>`
-                             : `<button class="sm primary" data-dl-id="${esc(c.id)}">⬇ Скачать</button>`
+                             : `<button class="sm primary" data-dl-id="${esc(c.id)}">${icon('download')} Скачать</button>`
                          }`
                   }
                 </div>
@@ -716,13 +753,13 @@ function renderMiniPlayer(): string {
 
   return `
     <div class="mini-player" id="mini-player">
-      <div class="cover" id="mini-open" style="width:44px;height:44px">${renderCover(cur)}</div>
+      <div class="cover" id="mini-open">${renderCover(cur)}</div>
       <div class="track-meta" id="mini-open-meta">
         <div class="track-title">${esc(cur.title)}</div>
         <div class="track-sub">${esc(cur.artist)}</div>
       </div>
-      <button class="sm primary" id="mini-play">${playerState.status === 'playing' ? '⏸' : '▶'}</button>
-      <button class="sm" id="mini-next">⏭</button>
+      <button class="sm primary" id="mini-play" aria-label="${playerState.status === 'playing' ? 'Пауза' : 'Воспроизвести'}">${icon(playerState.status === 'playing' ? 'pause' : 'play')}</button>
+      <button class="sm" id="mini-next" aria-label="Следующий трек">${icon('next')}</button>
       <div class="mini-progress"><span style="width:${pct}%"></span></div>
     </div>
   `;
@@ -733,35 +770,35 @@ function renderNowPlayingSheet(): string {
   const cur = playerState.currentTrack;
   const maxDur = playerState.duration > 0 ? playerState.duration : 100;
   const curVal = Math.min(playerState.currentTime, maxDur);
-  const repeatLabel = playerState.repeat === 'one' ? '🔂 1' : playerState.repeat === 'all' ? '🔁 Все' : '🔁 Выкл';
+  const repeatLabel = playerState.repeat === 'one' ? '1' : playerState.repeat === 'all' ? 'Все' : 'Выкл';
 
   return `
     <div class="overlay" id="np-overlay">
       <div class="sheet">
         <div class="sheet-head">
           <h2>Сейчас играет (Офлайн)</h2>
-          <button class="sm" id="np-close">✕</button>
+          <button class="sm" id="np-close" aria-label="Закрыть">${icon('close')}</button>
         </div>
-        <div class="np-cover">${renderCover(cur, '🎵')}</div>
+        <div class="np-cover">${renderCover(cur)}</div>
         <div style="text-align:center">
           <div style="font-size:20px;font-weight:700">${esc(cur.title)}</div>
           <div style="font-size:14px;color:var(--muted);margin-top:3px">${esc(cur.artist)}</div>
         </div>
         <div class="scrubber-row">
           <span>${formatTime(playerState.currentTime)}</span>
-          <input id="np-scrubber" type="range" min="0" max="${maxDur}" step="0.5" value="${curVal}" />
+          <input id="np-scrubber" aria-label="Позиция воспроизведения" type="range" min="0" max="${maxDur}" step="0.5" value="${curVal}" />
           <span>${formatTime(playerState.duration)}</span>
         </div>
         <div class="np-controls">
-          <button class="sm ${playerState.shuffle ? 'toggle-on' : ''}" id="np-shuffle">🔀</button>
-          <button id="np-prev">⏮</button>
-          <button class="primary big" id="np-play">${playerState.status === 'playing' ? '⏸' : '▶'}</button>
-          <button id="np-next">⏭</button>
-          <button class="sm ${playerState.repeat !== 'off' ? 'toggle-on' : ''}" id="np-repeat">${repeatLabel}</button>
+          <button class="sm ${playerState.shuffle ? 'toggle-on' : ''}" id="np-shuffle" aria-label="Перемешать" aria-pressed="${playerState.shuffle}">${icon('shuffle')}</button>
+          <button id="np-prev" aria-label="Предыдущий трек">${icon('next')}</button>
+          <button class="primary big" id="np-play" aria-label="${playerState.status === 'playing' ? 'Пауза' : 'Воспроизвести'}">${icon(playerState.status === 'playing' ? 'pause' : 'play')}</button>
+          <button id="np-next" aria-label="Следующий трек">${icon('next')}</button>
+          <button class="sm ${playerState.repeat !== 'off' ? 'toggle-on' : ''}" id="np-repeat" aria-label="Повтор: ${repeatLabel}">${icon('repeat')}<span>${repeatLabel}</span></button>
         </div>
         <div class="input-row">
-          <button id="np-add-pl" style="flex:1">+ В плейлист</button>
-          <button id="np-export-track" style="flex:1">📤 В «Файлы»</button>
+          <button id="np-add-pl" style="flex:1">${icon('addPlaylist')} В плейлист</button>
+          <button id="np-export-track" style="flex:1">${icon('share')} В «Файлы»</button>
         </div>
       </div>
     </div>
@@ -782,7 +819,7 @@ function renderPlaylistPickerModal(): string {
         </div>
         <div class="input-row">
           <input id="modal-new-pl" class="text-input" type="text" placeholder="Новый плейлист..." />
-          <button id="modal-create-pl" class="primary">+</button>
+          <button id="modal-create-pl" class="primary" aria-label="Создать плейлист">${icon('plus')}</button>
         </div>
         <div class="track-list">
           ${playlists
@@ -790,8 +827,8 @@ function renderPlaylistPickerModal(): string {
               const checked = pl.trackIds.includes(track.id);
               return `
                 <div class="check-item ${checked ? 'checked' : ''}" data-toggle-pl="${pl.id}">
-                  <span>${pl.isSystem ? '❤️ ' : '📂 '}${esc(pl.name)} (${pl.trackIds.length})</span>
-                  <strong>${checked ? '✓ В плейлисте' : '+ Добавить'}</strong>
+                  <span>${icon(pl.isSystem ? 'heart' : 'folder')} ${esc(pl.name)} (${pl.trackIds.length})</span>
+                  <strong>${icon(checked ? 'check' : 'plus')} ${checked ? 'В плейлисте' : 'Добавить'}</strong>
                 </div>
               `;
             })
@@ -835,11 +872,11 @@ function renderSettingsModal(): string {
           </div>
           ${backupStatus ? `<div id="backup-status-text" class="banner">${esc(backupStatus)}</div>` : ''}
           <div class="action-bar">
-            <button id="btn-backup-full" class="primary" ${backupBusy || tracks.length === 0 ? 'disabled' : ''}>📦 Полный бэкап (.zip)</button>
-            <button id="btn-backup-json" ${backupBusy ? 'disabled' : ''}>📋 playlists-backup.json</button>
+            <button id="btn-backup-full" class="primary" ${backupBusy || tracks.length === 0 ? 'disabled' : ''}>${icon('archive')} Полный бэкап (.zip)</button>
+            <button id="btn-backup-json" ${backupBusy ? 'disabled' : ''}>${icon('document')} playlists-backup.json</button>
           </div>
           <label class="file-btn ${backupBusy ? 'disabled' : ''}" for="restore-backup-input" style="width:100%">
-            📥 Восстановить из .zip / playlists-backup.json
+            ${icon('download')} Восстановить из .zip / playlists-backup.json
           </label>
           <input id="restore-backup-input" type="file" multiple accept=".zip,.json,application/zip,application/json,audio/*,.mp3,.m4a,.wav,.flac,.aac" />
         </div>
@@ -868,12 +905,16 @@ function render(): void {
     search: 'Поиск музыки',
   };
 
+  // При обновлении плеера DOM создаётся заново. Анимируем только новые панели и сообщения.
+  const openOverlays = new Set(Array.from(root.querySelectorAll('.overlay'), (el) => el.id));
+  const previousToast = root.querySelector('.toast')?.textContent;
+
   root.innerHTML = `
     <header class="topbar">
       <h1>${titles[activeTab]}</h1>
-      <div style="display:flex;gap:8px">
-        ${activeTab !== 'search' ? `<button class="icon-btn" id="btn-top-search" title="Поиск музыки">🔍</button>` : ''}
-        <button class="icon-btn" id="btn-settings" title="Настройки">⚙️</button>
+      <div class="topbar-actions">
+        ${activeTab !== 'search' ? `<button class="icon-btn" id="btn-top-search" title="Поиск музыки" aria-label="Поиск музыки">${icon('search')}</button>` : ''}
+        <button class="icon-btn" id="btn-settings" title="Настройки" aria-label="Настройки">${icon('settings')}</button>
       </div>
     </header>
 
@@ -882,21 +923,27 @@ function render(): void {
 
     <nav class="tabbar">
       <button class="tab-btn ${activeTab === 'library' ? 'active' : ''}" data-tab="library">
-        <span class="ico">🎵</span><span>Медиатека</span>
+        ${icon('note')}<span>Медиатека</span>
       </button>
       <button class="tab-btn ${activeTab === 'playlists' ? 'active' : ''}" data-tab="playlists">
-        <span class="ico">📂</span><span>Плейлисты</span>
+        ${icon('folder')}<span>Плейлисты</span>
       </button>
       <button class="tab-btn ${activeTab === 'search' ? 'active' : ''}" data-tab="search">
-        <span class="ico">🔍</span><span>Поиск</span>
+        ${icon('search')}<span>Поиск</span>
       </button>
     </nav>
 
     ${renderNowPlayingSheet()}
     ${renderPlaylistPickerModal()}
     ${renderSettingsModal()}
-    ${toastState ? `<div class="toast ${toastState.kind}">${esc(toastState.text)}</div>` : ''}
+    ${toastState ? `<div class="toast ${toastState.kind}" role="status">${esc(toastState.text)}</div>` : ''}
   `;
+
+  root.querySelectorAll('.overlay').forEach((el) => {
+    if (!openOverlays.has(el.id)) el.classList.add('opening');
+  });
+  const toast = root.querySelector('.toast');
+  if (toast && toast.textContent !== previousToast) toast.classList.add('opening');
 
   bindDomEvents();
 }
