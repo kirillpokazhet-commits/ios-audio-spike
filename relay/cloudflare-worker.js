@@ -135,16 +135,27 @@ function isAllowedHost(urlStr, allowedBase) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
     const reqUrl = new URL(request.url);
     const baseOrigin = (reqUrl.searchParams.get('origin') || DEFAULT_ORIGIN).replace(/\/+$/, '');
+    const expectedToken = (env && env.PERSONAL_TOKEN ? String(env.PERSONAL_TOKEN).trim() : '');
 
     if (reqUrl.pathname === '/health') {
-      return Response.json({ ok: true, mode: 'cloudflare-worker', defaultOrigin: DEFAULT_ORIGIN }, { headers: CORS_HEADERS });
+      return Response.json(
+        { ok: true, mode: 'cloudflare-worker', authRequired: Boolean(expectedToken), defaultOrigin: DEFAULT_ORIGIN },
+        { headers: CORS_HEADERS }
+      );
+    }
+
+    if (expectedToken) {
+      const provided = request.headers.get('X-Personal-Token') || reqUrl.searchParams.get('token') || '';
+      if (provided !== expectedToken) {
+        return Response.json({ error: 'Требуется корректный личный токен доступа (⚙️ Настройки)' }, { status: 401, headers: CORS_HEADERS });
+      }
     }
 
     if (reqUrl.pathname === '/api/imusic/search') {

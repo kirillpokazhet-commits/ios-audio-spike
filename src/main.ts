@@ -132,13 +132,14 @@ async function handleTogglePreview(candidate: ExternalTrackCandidate): Promise<v
 }
 
 function loadConfig(): SourceConfig {
-  let cfg: SourceConfig = { relayUrl: '', imusicOrigin: 'https://two.imusic.fm' };
+  let cfg: SourceConfig = { relayUrl: '', relayToken: '', imusicOrigin: 'https://two.imusic.fm' };
   try {
     const raw = localStorage.getItem(CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SourceConfig>;
       cfg = {
         relayUrl: parsed.relayUrl || '',
+        relayToken: parsed.relayToken || '',
         imusicOrigin: parsed.imusicOrigin || 'https://two.imusic.fm',
       };
     }
@@ -146,13 +147,20 @@ function loadConfig(): SourceConfig {
     // ignore
   }
 
-  // Автоматический захват ?relay=https://... из ссылки (удобно при первом открытии на iPhone)
+  // Автоматический захват ?relay=https://...&token=... из ссылки
   const params = new URLSearchParams(window.location.search);
   const relayFromUrl = params.get('relay');
+  const tokenFromUrl = params.get('token');
+  let changed = false;
   if (relayFromUrl) {
     cfg.relayUrl = relayFromUrl.trim().replace(/\/+$/, '');
-    saveConfig(cfg);
+    changed = true;
   }
+  if (tokenFromUrl !== null) {
+    cfg.relayToken = tokenFromUrl.trim();
+    changed = true;
+  }
+  if (changed) saveConfig(cfg);
   return cfg;
 }
 
@@ -243,6 +251,20 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
   await refreshLibrary(true);
 }
 
+async function searchProviderWithTimeout(
+  provider: ISourceProvider,
+  query: string,
+  timeoutMs = 6000
+): Promise<ExternalTrackCandidate[]> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await provider.search(query, sourceConfig, ctrl.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function handleSearch(): Promise<void> {
   const q = searchQuery.trim();
   if (!q || isSearching) return;
@@ -259,7 +281,9 @@ async function handleSearch(): Promise<void> {
         : providers.filter((p) => !p.requiresRelay);
 
       diagLog.log('SEARCH', `Единый поиск "${q}" по ${activeProviders.map((p) => p.id).join(', ')}`);
-      const settled = await Promise.allSettled(activeProviders.map((p) => p.search(q, sourceConfig)));
+      const settled = await Promise.allSettled(
+        activeProviders.map((p) => searchProviderWithTimeout(p, q, p.id === 'youtube' ? 10000 : 5000))
+      );
 
       const merged: ExternalTrackCandidate[] = [];
       const errors: string[] = [];
@@ -638,8 +662,10 @@ function renderSettingsModal(): string {
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:10px">
-          <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay) для two.imusic.fm:</label>
-          <input id="cfg-relay" class="text-input" type="url" placeholder="https://your-worker.workers.dev" value="${esc(sourceConfig.relayUrl)}" />
+          <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay):</label>
+          <input id="cfg-relay" class="text-input" type="url" placeholder="https://personal-music-relay.yourname.workers.dev" value="${esc(sourceConfig.relayUrl)}" />
+          <label style="font-size:13px;color:var(--muted)">Личный токен доступа (опционально):</label>
+          <input id="cfg-token" class="text-input" type="password" placeholder="Если задан PERSONAL_TOKEN в Worker" value="${esc(sourceConfig.relayToken)}" />
           <label style="font-size:13px;color:var(--muted)">Домен-зеркало iMusic:</label>
           <input id="cfg-origin" class="text-input" type="url" value="${esc(sourceConfig.imusicOrigin)}" />
           <button id="cfg-save" class="primary">Сохранить настройки</button>
@@ -958,8 +984,9 @@ function bindDomEvents(): void {
   });
   document.getElementById('cfg-save')?.addEventListener('click', () => {
     const relay = (document.getElementById('cfg-relay') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || '';
+    const token = (document.getElementById('cfg-token') as HTMLInputElement | null)?.value.trim() || '';
     const origin = (document.getElementById('cfg-origin') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || 'https://two.imusic.fm';
-    sourceConfig = { relayUrl: relay, imusicOrigin: origin };
+    sourceConfig = { relayUrl: relay, relayToken: token, imusicOrigin: origin };
     saveConfig(sourceConfig);
     showSettings = false;
     render();

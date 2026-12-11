@@ -224,11 +224,29 @@ const server = http.createServer(async (req, res) => {
 
   const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
   const baseOrigin = (reqUrl.searchParams.get('origin') || DEFAULT_ORIGIN).replace(/\/+$/, '');
+  const expectedToken = (process.env.PERSONAL_TOKEN || '').trim();
 
   if (reqUrl.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, mode: 'local-relay', ytDlp: YT_DLP_BIN, defaultOrigin: DEFAULT_ORIGIN }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        mode: 'local-relay',
+        authRequired: Boolean(expectedToken),
+        ytDlp: YT_DLP_BIN,
+        defaultOrigin: DEFAULT_ORIGIN,
+      })
+    );
     return;
+  }
+
+  if (expectedToken) {
+    const provided = String(req.headers['x-personal-token'] || reqUrl.searchParams.get('token') || '');
+    if (provided !== expectedToken) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Требуется корректный личный токен доступа (⚙️ Настройки)' }));
+      return;
+    }
   }
 
   // --- 1. iMusic Search ---

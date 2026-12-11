@@ -1,5 +1,5 @@
 import type { ExternalTrackCandidate } from '../types';
-import type { ISourceProvider, SourceConfig } from './ISourceProvider';
+import { appendRelayToken, buildRelayHeaders, type ISourceProvider, type SourceConfig } from './ISourceProvider';
 
 interface RelaySearchResponse {
   tracks?: Array<{
@@ -28,7 +28,7 @@ export class ImusicProvider implements ISourceProvider {
     const origin = (config.imusicOrigin || 'https://two.imusic.fm').trim().replace(/\/+$/, '');
     const url = `${relay}/api/imusic/search?q=${encodeURIComponent(query)}&origin=${encodeURIComponent(origin)}`;
 
-    const res = await fetch(url, { signal });
+    const res = await fetch(url, { signal, headers: buildRelayHeaders(config) });
     const data = (await res.json()) as RelaySearchResponse;
     if (!res.ok || data.error) {
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -50,6 +50,9 @@ export class ImusicProvider implements ISourceProvider {
   buildDownloadRequestUrl(candidate: ExternalTrackCandidate, config: SourceConfig): string {
     const relay = config.relayUrl.trim().replace(/\/+$/, '');
     const origin = (config.imusicOrigin || 'https://two.imusic.fm').trim().replace(/\/+$/, '');
-    return `${relay}/api/imusic/download?url=${encodeURIComponent(candidate.downloadUrl)}&origin=${encodeURIComponent(origin)}`;
+    return appendRelayToken(
+      `${relay}/api/imusic/download?url=${encodeURIComponent(candidate.downloadUrl)}&origin=${encodeURIComponent(origin)}`,
+      config
+    );
   }
 }

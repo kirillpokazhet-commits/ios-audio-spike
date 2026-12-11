@@ -1,5 +1,5 @@
 import type { ExternalTrackCandidate } from '../types';
-import type { ISourceProvider, SourceConfig } from './ISourceProvider';
+import { appendRelayToken, buildRelayHeaders, type ISourceProvider, type SourceConfig } from './ISourceProvider';
 
 interface YtSearchResponse {
   tracks?: Array<{
@@ -25,7 +25,7 @@ export class YouTubeProvider implements ISourceProvider {
     }
 
     const url = `${relay}/api/yt/search?q=${encodeURIComponent(query)}`;
-    const res = await fetch(url, { signal });
+    const res = await fetch(url, { signal, headers: buildRelayHeaders(config) });
     const data = (await res.json()) as YtSearchResponse;
     if (!res.ok || data.error) {
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -47,6 +47,6 @@ export class YouTubeProvider implements ISourceProvider {
   buildDownloadRequestUrl(candidate: ExternalTrackCandidate, config: SourceConfig): string {
     const relay = config.relayUrl.trim().replace(/\/+$/, '');
     const videoId = candidate.id.replace(/^yt:/, '');
-    return `${relay}/api/yt/download?id=${encodeURIComponent(videoId)}`;
+    return appendRelayToken(`${relay}/api/yt/download?id=${encodeURIComponent(videoId)}`, config);
   }
 }
