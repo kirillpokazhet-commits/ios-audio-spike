@@ -302,6 +302,12 @@ export class OpfsStorageAdapter implements IStoragePort {
     return pl;
   }
 
+  async renamePlaylist(playlistId: string, newName: string): Promise<void> {
+    const name = newName.trim();
+    if (!name || playlistId === FAVORITES_ID) return;
+    await this.db.playlists.where('id').equals(playlistId).and((pl) => !pl.isSystem).modify({ name });
+  }
+
   async upsertPlaylist(playlist: Playlist): Promise<Playlist> {
     await this.db.playlists.put(playlist);
     return playlist;

@@ -22,6 +22,7 @@ export interface IStoragePort {
   // Playlists
   listPlaylists(): Promise<Playlist[]>;
   createPlaylist(name: string): Promise<Playlist>;
+  renamePlaylist(playlistId: string, newName: string): Promise<void>;
   upsertPlaylist(playlist: Playlist): Promise<Playlist>;
   deletePlaylist(playlistId: string): Promise<void>;
   toggleTrackInPlaylist(playlistId: string, trackId: string): Promise<Playlist | null>;

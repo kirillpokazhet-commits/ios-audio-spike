@@ -4,6 +4,10 @@ export type PlayerStateListener = (state: PlayerStateSnapshot) => void;
 
 export interface IAudioEnginePort {
   setQueue(tracks: LocalTrack[], startIndex?: number): void;
+  playNext(track: LocalTrack): void;
+  addToQueueEnd(track: LocalTrack): void;
+  getQueue(): LocalTrack[];
+  removeFromQueue(index: number): void;
   setTransitionMode(mode: TransitionMode): void;
   setAudioSessionEnabled(enabled: boolean): void;
   setShuffle(enabled: boolean): void;
