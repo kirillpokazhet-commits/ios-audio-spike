@@ -74,6 +74,24 @@ body {
   gap: 12px;
 }
 
+.home-search-btn {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 13px 15px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.home-search-btn:active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 .action-bar {
   display: flex;
   gap: 8px;

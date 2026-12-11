@@ -32,7 +32,7 @@ const providers: ISourceProvider[] = [new ImusicProvider(), new InternetArchiveP
 
 type TabId = 'library' | 'playlists' | 'search';
 
-let activeTab: TabId = 'search';
+let activeTab: TabId = 'library';
 let selectedPlaylistId: string | null = null;
 let selectedProviderId = 'imusic';
 
@@ -239,6 +239,11 @@ function renderLibraryTab(): string {
 
   return `
     <div class="page">
+      <button id="btn-home-open-search" class="home-search-btn" type="button">
+        <span>🔍</span>
+        <span>Найти и скачать музыку (two.imusic.fm)...</span>
+      </button>
+
       <div class="action-bar">
         <button id="btn-play-all" class="primary" ${visible.length === 0 ? 'disabled' : ''}>▶ Слушать всё</button>
         <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>🔀 Вперемешку</button>
@@ -559,7 +564,10 @@ function render(): void {
   root.innerHTML = `
     <header class="topbar">
       <h1>${titles[activeTab]}</h1>
-      <button class="icon-btn" id="btn-settings" title="Настройки">⚙️</button>
+      <div style="display:flex;gap:8px">
+        ${activeTab !== 'search' ? `<button class="icon-btn" id="btn-top-search" title="Поиск музыки">🔍</button>` : ''}
+        <button class="icon-btn" id="btn-settings" title="Настройки">⚙️</button>
+      </div>
     </header>
 
     ${activeTab === 'library' ? renderLibraryTab() : activeTab === 'playlists' ? renderPlaylistsTab() : renderSearchTab()}
@@ -590,6 +598,17 @@ function bindDomEvents(): void {
     showSettings = true;
     render();
   });
+
+  const openSearchWithFocus = () => {
+    activeTab = 'search';
+    selectedPlaylistId = null;
+    render();
+    const input = document.getElementById('search-input') as HTMLInputElement | null;
+    if (input) input.focus();
+  };
+
+  document.getElementById('btn-top-search')?.addEventListener('click', openSearchWithFocus);
+  document.getElementById('btn-home-open-search')?.addEventListener('click', openSearchWithFocus);
 
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
