@@ -4,6 +4,7 @@ import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
 import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
 import { ImusicProvider } from './core/sources/ImusicProvider';
+import { YouTubeProvider } from './core/sources/YouTubeProvider';
 import { InternetArchiveProvider } from './core/sources/InternetArchiveProvider';
 import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvider';
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
@@ -28,7 +29,7 @@ const CONFIG_KEY = 'gem_music_source_config_v1';
 const storage = new OpfsStorageAdapter();
 const engine = new Html5AudioEngine(storage);
 
-const providers: ISourceProvider[] = [new ImusicProvider(), new InternetArchiveProvider()];
+const providers: ISourceProvider[] = [new ImusicProvider(), new YouTubeProvider(), new InternetArchiveProvider()];
 
 type TabId = 'library' | 'playlists' | 'search';
 

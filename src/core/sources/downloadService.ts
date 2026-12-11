@@ -65,6 +65,8 @@ export async function downloadCandidateToLibrary(
   const { coverBlob, album } = await coverPromise;
   const safeBase = `${candidate.artist} - ${candidate.title}`.replace(/[\\/:*?"<>|]+/g, '').trim() || 'track';
   const id = crypto.randomUUID ? crypto.randomUUID() : `dl-${Date.now()}-${Math.random()}`;
+  const mime = audioBlob.type || 'audio/mpeg';
+  const ext = mime.includes('mp4') || mime.includes('m4a') ? '.m4a' : mime.includes('webm') ? '.webm' : '.mp3';
 
   return storage.saveAudioFile(
     audioBlob,
@@ -74,8 +76,8 @@ export async function downloadCandidateToLibrary(
       title: candidate.title,
       artist: candidate.artist,
       album: album || candidate.album || provider.name,
-      fileName: `${safeBase}.mp3`,
-      mimeType: audioBlob.type || 'audio/mpeg',
+      fileName: `${safeBase}${ext}`,
+      mimeType: mime,
       durationSec: candidate.durationSec,
     },
     coverBlob
