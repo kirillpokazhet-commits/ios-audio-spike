@@ -614,7 +614,7 @@ function renderPlaylistsTab(): string {
     }
     const plTracks = getPlaylistTracks(pl);
     return `
-      <div class="page">
+      <div class="page playlist-detail">
         <div class="action-bar" style="align-items:center">
           <button id="btn-pl-back" class="sm">${icon('back')} Назад</button>
           <strong style="font-size:17px;flex:1">${esc(pl.name)} (${plTracks.length})</strong>
@@ -948,7 +948,110 @@ function render(): void {
   bindDomEvents();
 }
 
+type SwipeSurface = 'sheet' | 'playlist' | 'mini';
+
+function swipeDirection(surface: SwipeSurface, dx: number, dy: number) {
+  if (surface === 'sheet') return dy > Math.abs(dx) ? 'down' : null;
+  if (surface === 'playlist') return dx > Math.abs(dy) * 1.5 ? 'right' : null;
+  if (-dy > Math.abs(dx)) return 'up';
+  if (Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'left' : 'right';
+  return null;
+}
+
+function dismissSheet(sheet: HTMLElement): void {
+  const overlay = sheet.closest<HTMLElement>('.overlay');
+  sheet.classList.add('dismissing');
+  // При уменьшенном движении перехода нет, и шторка закроется сразу.
+  const transitions = sheet.getAnimations().map((animation) => animation.finished);
+  void Promise.allSettled(transitions).then(() => {
+    if (overlay?.isConnected) overlay.click();
+  });
+}
+
+function bindSwipe(element: HTMLElement, surface: SwipeSurface): void {
+  let start: Touch | null = null;
+  let direction: ReturnType<typeof swipeDirection> = null;
+
+  function reset(): void {
+    start = null;
+    if (!direction) return;
+    direction = null;
+    element.classList.remove('swiping');
+    element.style.removeProperty('transform');
+  }
+
+  element.addEventListener('touchstart', (event) => {
+    reset();
+    if (event.touches.length !== 1 || element.classList.contains('dismissing')) return;
+    if (event.target instanceof Element && event.target.closest('input, select, textarea, .log-box')) return;
+    if (surface === 'sheet' && element.scrollTop > 0) return;
+    start = event.touches[0];
+  }, { passive: true });
+
+  element.addEventListener('touchmove', (event) => {
+    if (!start) return;
+    const touch = event.touches[0];
+    if (event.touches.length !== 1 || touch.identifier !== start.identifier) return reset();
+    if (surface === 'sheet' && element.scrollTop > 0) return reset();
+
+    const dx = touch.clientX - start.clientX;
+    const dy = touch.clientY - start.clientY;
+    // Не перехватываем тап и не превращаем начатую прокрутку в свайп.
+    if (!direction && Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
+    const current = swipeDirection(surface, dx, dy);
+    if (!current || (direction && current !== direction)) return reset();
+    if (!direction) {
+      direction = current;
+      element.closest('.overlay')?.classList.remove('opening');
+      element.classList.add('swiping');
+    }
+
+    if (event.cancelable) event.preventDefault();
+    if (surface === 'sheet') {
+      element.style.transform = `translateY(${dy}px)`;
+    } else if (surface === 'playlist') {
+      element.style.transform = `translateX(${dx * 0.4}px)`;
+    } else {
+      const offset = direction === 'up' ? dy : dx;
+      const axis = direction === 'up' ? 'Y' : 'X';
+      element.style.transform = `translate${axis}(${Math.max(-24, Math.min(24, offset * 0.25))}px)`;
+    }
+  }, { passive: false });
+
+  element.addEventListener('touchend', (event) => {
+    if (!start || !direction) return reset();
+    const touch = event.changedTouches[0];
+    if (event.touches.length || touch.identifier !== start.identifier) return reset();
+    const dx = touch.clientX - start.clientX;
+    const dy = touch.clientY - start.clientY;
+    const swipe = direction;
+    if (surface === 'sheet' && element.scrollTop > 0) return reset();
+    reset();
+    if (event.cancelable) event.preventDefault();
+    if (swipe !== swipeDirection(surface, dx, dy)) return;
+
+    if (surface === 'sheet') {
+      if (dy > 90) dismissSheet(element);
+    } else if (surface === 'playlist') {
+      if (dx > 75 && selectedPlaylistId !== null) document.getElementById('btn-pl-back')?.click();
+    } else if (swipe === 'up') {
+      if (-dy > 35) document.getElementById('mini-open')?.click();
+    } else if (Math.abs(dx) > 55) {
+      if (swipe === 'left') void engine.next('mini-next');
+      else void engine.previous('mini-prev');
+    }
+  }, { passive: false });
+
+  element.addEventListener('touchcancel', reset, { passive: true });
+}
+
 function bindDomEvents(): void {
+  document.querySelectorAll<HTMLElement>('.sheet').forEach((sheet) => bindSwipe(sheet, 'sheet'));
+  const playlist = document.querySelector<HTMLElement>('.playlist-detail');
+  if (playlist && selectedPlaylistId !== null) bindSwipe(playlist, 'playlist');
+  const mini = document.getElementById('mini-player');
+  if (mini) bindSwipe(mini, 'mini');
+
   document.getElementById('btn-settings')?.addEventListener('click', () => {
     showSettings = true;
     render();
