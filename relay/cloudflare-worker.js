@@ -72,6 +72,55 @@ function parseImusicTracks(html, baseOrigin) {
   return tracks;
 }
 
+function parseMuzonovTracks(html) {
+  const tracks = [];
+  const blocks = html.split(/<div\s+class="top-song\b/i).slice(1);
+  for (const raw of blocks) {
+    const mp3Match = raw.match(/class="mp3-link"[^>]*rel="([^"]+\.mp3[^"]*)"/i);
+    if (!mp3Match) continue;
+
+    const artistMatch = raw.match(/class="[^"]*song-artist[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const titleMatch = raw.match(/class="[^"]*song-song[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const durMatch = raw.match(/<div\s+class="song-size">\s*(\d{1,2}:\d{2})\s*<\/div>/i);
+    const imgMatch = raw.match(/<img[^>]+src="([^"]+)"/i);
+
+    const downloadUrl = decodeHtmlEntities(mp3Match[1]);
+    const artist = artistMatch ? decodeHtmlEntities(artistMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Artist';
+    const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Title';
+
+    let durationSec = 0;
+    if (durMatch) {
+      const [m, s] = durMatch[1].split(':').map(Number);
+      durationSec = (m || 0) * 60 + (s || 0);
+    }
+
+    let coverUrl = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
+    if (coverUrl.includes('no_image')) coverUrl = '';
+    else if (coverUrl.startsWith('/')) coverUrl = `https://muzonov.net${coverUrl}`;
+
+    tracks.push({
+      id: `muzonov:${btoa(downloadUrl).slice(0, 24)}`,
+      sourceId: 'muzonov',
+      title,
+      artist,
+      album: '',
+      durationSec,
+      coverUrl,
+      downloadUrl,
+    });
+  }
+  return tracks;
+}
+
+function isAllowedMuzonovHost(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    return u.protocol === 'https:' && (u.hostname.endsWith('muzonov.net') || u.hostname.endsWith('muzave.com'));
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedHost(urlStr, allowedBase) {
   try {
     const u = new URL(urlStr);
@@ -138,6 +187,42 @@ export default {
       const contentRange = upstream.headers.get('content-range');
       if (contentRange) headers.set('Content-Range', contentRange);
 
+      return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
+    }
+
+    if (reqUrl.pathname === '/api/muzonov/search') {
+      const q = (reqUrl.searchParams.get('q') || '').trim();
+      if (!q) return Response.json({ tracks: [] }, { headers: CORS_HEADERS });
+
+      const upstream = await fetch(`https://muzonov.net/index.php?do=search&subaction=search&story=${encodeURIComponent(q)}`, {
+        headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
+      });
+      if (!upstream.ok) {
+        return Response.json({ error: `Muzonov HTTP ${upstream.status}` }, { status: 502, headers: CORS_HEADERS });
+      }
+      return Response.json({ tracks: parseMuzonovTracks(await upstream.text()) }, { headers: CORS_HEADERS });
+    }
+
+    if (reqUrl.pathname === '/api/muzonov/download') {
+      const target = reqUrl.searchParams.get('url') || '';
+      if (!target || !isAllowedMuzonovHost(target)) {
+        return Response.json({ error: 'Invalid Muzonov URL' }, { status: 400, headers: CORS_HEADERS });
+      }
+      const upstreamHeaders = { 'User-Agent': UA, Referer: 'https://muzonov.net/' };
+      const rangeHeader = request.headers.get('Range');
+      if (rangeHeader) upstreamHeaders.Range = rangeHeader;
+
+      const upstream = await fetch(target, { headers: upstreamHeaders });
+      if (!upstream.ok) {
+        return Response.json({ error: `Muzonov HTTP ${upstream.status}` }, { status: 502, headers: CORS_HEADERS });
+      }
+      const headers = new Headers(CORS_HEADERS);
+      headers.set('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
+      headers.set('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+      const len = upstream.headers.get('content-length');
+      if (len) headers.set('Content-Length', len);
+      const cr = upstream.headers.get('content-range');
+      if (cr) headers.set('Content-Range', cr);
       return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
     }
 

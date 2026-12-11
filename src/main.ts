@@ -5,7 +5,10 @@ import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
 import { ImusicProvider } from './core/sources/ImusicProvider';
 import { YouTubeProvider } from './core/sources/YouTubeProvider';
+import { MuzonovProvider } from './core/sources/MuzonovProvider';
+import { AudiusProvider } from './core/sources/AudiusProvider';
 import { InternetArchiveProvider } from './core/sources/InternetArchiveProvider';
+import { deduplicateCandidates } from './core/sources/dedupe';
 import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvider';
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
 import type {
@@ -29,13 +32,19 @@ const CONFIG_KEY = 'gem_music_source_config_v1';
 const storage = new OpfsStorageAdapter();
 const engine = new Html5AudioEngine(storage);
 
-const providers: ISourceProvider[] = [new ImusicProvider(), new YouTubeProvider(), new InternetArchiveProvider()];
+const providers: ISourceProvider[] = [
+  new ImusicProvider(),
+  new YouTubeProvider(),
+  new MuzonovProvider(),
+  new AudiusProvider(),
+  new InternetArchiveProvider(),
+];
 
 type TabId = 'library' | 'playlists' | 'search';
 
 let activeTab: TabId = 'library';
 let selectedPlaylistId: string | null = null;
-let selectedProviderId = 'imusic';
+let selectedProviderId = 'all';
 
 let tracks: LocalTrack[] = [];
 let playlists: Playlist[] = [];
@@ -237,17 +246,43 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
 async function handleSearch(): Promise<void> {
   const q = searchQuery.trim();
   if (!q || isSearching) return;
-  const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
 
   isSearching = true;
   searchError = null;
   render();
 
   try {
-    diagLog.log('SEARCH', `Поиск "${q}" через ${provider.name}`);
-    searchResults = await provider.search(q, sourceConfig);
-    if (searchResults.length === 0) {
-      searchError = 'Ничего не найдено. Попробуйте изменить запрос.';
+    if (selectedProviderId === 'all') {
+      const hasRelay = Boolean(sourceConfig.relayUrl.trim());
+      const activeProviders = hasRelay
+        ? providers.filter((p) => p.id === 'imusic' || p.id === 'youtube' || p.id === 'audius')
+        : providers.filter((p) => !p.requiresRelay);
+
+      diagLog.log('SEARCH', `Единый поиск "${q}" по ${activeProviders.map((p) => p.id).join(', ')}`);
+      const settled = await Promise.allSettled(activeProviders.map((p) => p.search(q, sourceConfig)));
+
+      const merged: ExternalTrackCandidate[] = [];
+      const errors: string[] = [];
+      for (const res of settled) {
+        if (res.status === 'fulfilled') {
+          merged.push(...res.value);
+        } else {
+          errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
+        }
+      }
+
+      searchResults = deduplicateCandidates(merged);
+      if (searchResults.length === 0) {
+        searchError = errors[0] || 'Ничего не найдено. Попробуйте изменить запрос.';
+      }
+    } else {
+      const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
+      diagLog.log('SEARCH', `Поиск "${q}" через ${provider.name}`);
+      const raw = await provider.search(q, sourceConfig);
+      searchResults = deduplicateCandidates(raw);
+      if (searchResults.length === 0) {
+        searchError = 'Ничего не найдено. Попробуйте изменить запрос.';
+      }
     }
   } catch (err) {
     searchResults = [];
@@ -309,7 +344,7 @@ function renderLibraryTab(): string {
     <div class="page">
       <button id="btn-home-open-search" class="home-search-btn" type="button">
         <span>🔍</span>
-        <span>Найти и скачать музыку (two.imusic.fm)...</span>
+        <span>Найти и скачать музыку...</span>
       </button>
 
       <div class="action-bar">
@@ -431,13 +466,14 @@ function renderPlaylistsTab(): string {
 }
 
 function renderSearchTab(): string {
-  const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
-  const needsRelay = provider.requiresRelay && !sourceConfig.relayUrl.trim();
+  const provider = selectedProviderId === 'all' ? null : providers.find((p) => p.id === selectedProviderId);
+  const needsRelay = (selectedProviderId === 'all' || Boolean(provider?.requiresRelay)) && !sourceConfig.relayUrl.trim();
 
   return `
     <div class="page">
       <div class="input-row">
         <select id="provider-select" class="text-input">
+          <option value="all" ${selectedProviderId === 'all' ? 'selected' : ''}>🌐 Все источники (без дублей)</option>
           ${providers
             .map((p) => `<option value="${p.id}" ${p.id === selectedProviderId ? 'selected' : ''}>${esc(p.name)}</option>`)
             .join('')}
@@ -447,8 +483,7 @@ function renderSearchTab(): string {
       ${
         needsRelay
           ? `<div class="banner">
-              Для поиска по <b>two.imusic.fm</b> из браузера iPhone нужен URL вашего прокси-адаптера (Relay).
-              Укажите его в <b>⚙️ Настройках</b> или выберите источник <b>Internet Archive (без прокси)</b>.
+              Без Relay URL работают только <b>Audius</b> и <b>Internet Archive</b>. Для <b>two.imusic.fm</b>, <b>YouTube Music</b> и <b>Muzonov</b> укажите Relay URL в <b>⚙️ Настройках</b>.
             </div>`
           : ''
       }

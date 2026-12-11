@@ -107,6 +107,58 @@ function parseImusicTracks(html, baseOrigin) {
   return tracks;
 }
 
+function parseMuzonovTracks(html) {
+  const tracks = [];
+  const blocks = html.split(/<div\s+class="top-song\b/i).slice(1);
+  for (const raw of blocks) {
+    const mp3Match = raw.match(/class="mp3-link"[^>]*rel="([^"]+\.mp3[^"]*)"/i);
+    if (!mp3Match) continue;
+
+    const artistMatch = raw.match(/class="[^"]*song-artist[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const titleMatch = raw.match(/class="[^"]*song-song[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const durMatch = raw.match(/<div\s+class="song-size">\s*(\d{1,2}:\d{2})\s*<\/div>/i);
+    const imgMatch = raw.match(/<img[^>]+src="([^"]+)"/i);
+
+    const downloadUrl = decodeHtmlEntities(mp3Match[1]);
+    const artist = artistMatch ? decodeHtmlEntities(artistMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Artist';
+    const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Title';
+
+    let durationSec = 0;
+    if (durMatch) {
+      const [m, s] = durMatch[1].split(':').map(Number);
+      durationSec = (m || 0) * 60 + (s || 0);
+    }
+
+    let coverUrl = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
+    if (coverUrl.includes('no_image')) coverUrl = '';
+    else if (coverUrl.startsWith('/')) coverUrl = `https://muzonov.net${coverUrl}`;
+
+    tracks.push({
+      id: `muzonov:${Buffer.from(downloadUrl).toString('base64').slice(0, 24)}`,
+      sourceId: 'muzonov',
+      title,
+      artist,
+      album: '',
+      durationSec,
+      coverUrl,
+      downloadUrl,
+    });
+  }
+  return tracks;
+}
+
+function isAllowedMuzonovHost(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    return (
+      u.protocol === 'https:' &&
+      (u.hostname.endsWith('muzonov.net') || u.hostname.endsWith('muzave.com'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedHost(urlStr, allowedBase) {
   try {
     const u = new URL(urlStr);
@@ -219,13 +271,35 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
+      // Если это внешний play_song3.php трек с 11-символьным YouTube ID, и two.imusic.fm отдаёт 500,
+      // автоматически подхватываем аудиопоток через yt-dlp без ошибки для пользователя.
+      const targetUrlObj = new URL(target);
+      const song3YtId =
+        targetUrlObj.pathname.includes('song3.php') && /^[a-zA-Z0-9_-]{11}$/.test(targetUrlObj.searchParams.get('id') || '')
+          ? targetUrlObj.searchParams.get('id')
+          : null;
+
       const upstreamHeaders = { 'User-Agent': UA, Referer: `${baseOrigin}/` };
       if (req.headers.range) upstreamHeaders.Range = String(req.headers.range);
 
-      const upstream = await fetch(target, { headers: upstreamHeaders });
-      if (!upstream.ok || !upstream.body) {
+      let upstream = null;
+      if (song3YtId) {
+        // Сразу идём через быстрый yt-dlp fallback, не тратя время на заведомый 500 от play_song3.php
+        const directUrl = await resolveYtDirectAudioUrl(song3YtId);
+        const ytHeaders = { 'User-Agent': UA };
+        if (req.headers.range) ytHeaders.Range = String(req.headers.range);
+        upstream = await fetch(directUrl, { headers: ytHeaders });
+      } else {
+        upstream = await fetch(target, { headers: upstreamHeaders });
+      }
+
+      if (!upstream || !upstream.ok || !upstream.body) {
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: `Источник вернул HTTP ${upstream.status} (попробуйте источник YouTube Music)` }));
+        res.end(
+          JSON.stringify({
+            error: `Источник вернул HTTP ${upstream?.status ?? 'ERR'} (попробуйте источник YouTube Music)`,
+          })
+        );
         return;
       }
 
@@ -315,6 +389,62 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+    }
+    return;
+  }
+
+  // --- 5. Muzonov.net Search ---
+  if (reqUrl.pathname === '/api/muzonov/search') {
+    const q = (reqUrl.searchParams.get('q') || '').trim();
+    if (!q) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ tracks: [] }));
+      return;
+    }
+
+    try {
+      const targetUrl = `https://muzonov.net/index.php?do=search&subaction=search&story=${encodeURIComponent(q)}`;
+      const upstream = await fetch(targetUrl, {
+        headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
+      });
+      if (!upstream.ok) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: `Muzonov HTTP ${upstream.status}` }));
+        return;
+      }
+      const html = await upstream.text();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ tracks: parseMuzonovTracks(html) }));
+    } catch (err) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: String(err) }));
+    }
+    return;
+  }
+
+  // --- 6. Muzonov.net Download / Preview ---
+  if (reqUrl.pathname === '/api/muzonov/download') {
+    const target = reqUrl.searchParams.get('url') || '';
+    if (!target || !isAllowedMuzonovHost(target)) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Invalid Muzonov URL' }));
+      return;
+    }
+
+    try {
+      const upstreamHeaders = { 'User-Agent': UA, Referer: 'https://muzonov.net/' };
+      if (req.headers.range) upstreamHeaders.Range = String(req.headers.range);
+
+      const upstream = await fetch(target, { headers: upstreamHeaders });
+      if (!upstream.ok || !upstream.body) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: `Muzonov download HTTP ${upstream.status}` }));
+        return;
+      }
+      await pipeUpstreamAudio(upstream, res);
+    } catch (err) {
+      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: String(err) }));
     }
     return;
   }
