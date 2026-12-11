@@ -489,3 +489,39 @@ select.text-input {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.file-btn.disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  top: calc(14px + env(safe-area-inset-top));
+  max-width: min(calc(100% - 28px), 560px);
+  padding: 10px 15px;
+  border-radius: 14px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  z-index: 60;
+  background: rgba(24, 24, 36, 0.96);
+  border: 1px solid var(--border);
+  color: var(--text);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  text-align: center;
+}
+
+.toast.ok {
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #a7f3d0;
+}
+
+.toast.err {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fecaca;
+}

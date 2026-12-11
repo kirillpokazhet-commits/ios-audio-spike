@@ -2,6 +2,7 @@ import type { IStoragePort } from '../ports/IStoragePort';
 import type { ExternalTrackCandidate, LocalTrack } from '../types';
 import type { ISourceProvider, SourceConfig } from './ISourceProvider';
 import { fetchEnrichedCover } from './metadataEnricher';
+import { computeBlobSha256 } from '../hash';
 import { diagLog } from '../logger';
 
 export interface DownloadProgress {
@@ -10,13 +11,18 @@ export interface DownloadProgress {
   percent: number | null;
 }
 
+export interface DownloadResult {
+  track: LocalTrack;
+  duplicate: boolean;
+}
+
 export async function downloadCandidateToLibrary(
   candidate: ExternalTrackCandidate,
   provider: ISourceProvider,
   config: SourceConfig,
   storage: IStoragePort,
   onProgress?: (p: DownloadProgress) => void
-): Promise<LocalTrack> {
+): Promise<DownloadResult> {
   const url = provider.buildDownloadRequestUrl(candidate, config);
   diagLog.log('SEARCH', `Скачивание "${candidate.artist} — ${candidate.title}" (${provider.name})...`);
 
@@ -62,17 +68,30 @@ export async function downloadCandidateToLibrary(
     audioBlob = await res.blob();
   }
 
+  const sha256 = await computeBlobSha256(audioBlob);
+  if (sha256) {
+    const existing = await storage.findTrackBySha256(sha256);
+    if (existing) {
+      diagLog.log(
+        'OPFS',
+        `Скачанный трек "${candidate.artist} — ${candidate.title}" совпал по SHA-256 с "${existing.artist} — ${existing.title}"`
+      );
+      return { track: existing, duplicate: true };
+    }
+  }
+
   const { coverBlob, album } = await coverPromise;
   const safeBase = `${candidate.artist} - ${candidate.title}`.replace(/[\\/:*?"<>|]+/g, '').trim() || 'track';
   const id = crypto.randomUUID ? crypto.randomUUID() : `dl-${Date.now()}-${Math.random()}`;
   const mime = audioBlob.type || 'audio/mpeg';
   const ext = mime.includes('mp4') || mime.includes('m4a') ? '.m4a' : mime.includes('webm') ? '.webm' : '.mp3';
 
-  return storage.saveAudioFile(
+  const saved = await storage.saveAudioFile(
     audioBlob,
     {
       id,
       sourceTrackId: candidate.id,
+      sha256,
       title: candidate.title,
       artist: candidate.artist,
       album: album || candidate.album || provider.name,
@@ -82,4 +101,5 @@ export async function downloadCandidateToLibrary(
     },
     coverBlob
   );
+  return { track: saved, duplicate: false };
 }

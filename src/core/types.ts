@@ -1,6 +1,7 @@
 export interface LocalTrack {
   id: string;
   sourceTrackId?: string;
+  sha256?: string;
   title: string;
   artist: string;
   album: string;
@@ -62,6 +63,6 @@ export interface DiagnosticLogEntry {
   ts: number;
   timeStr: string;
   visibility: DocumentVisibilityState;
-  category: 'AUDIO' | 'OPFS' | 'MEDIA_SESSION' | 'SEARCH' | 'SYSTEM' | 'ERROR';
+  category: 'AUDIO' | 'OPFS' | 'MEDIA_SESSION' | 'SEARCH' | 'BACKUP' | 'SYSTEM' | 'ERROR';
   message: string;
 }

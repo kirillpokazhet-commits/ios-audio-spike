@@ -11,6 +11,13 @@ import { InternetArchiveProvider } from './core/sources/InternetArchiveProvider'
 import { deduplicateCandidates } from './core/sources/dedupe';
 import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvider';
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
+import { computeBlobSha256 } from './core/hash';
+import {
+  exportFullLibraryBackup,
+  exportPlaylistsJsonBackup,
+  exportTrackToFiles,
+  restoreFromBackupFiles,
+} from './core/backup/backupService';
 import type {
   DiagnosticLogEntry,
   ExternalTrackCandidate,
@@ -64,6 +71,21 @@ let downloadProgressMap = new Map<string, string>();
 let playlistModalTrackId: string | null = null;
 let showNowPlaying = false;
 let showSettings = false;
+let backupBusy = false;
+let backupStatus: string | null = null;
+let toastState: { text: string; kind: 'ok' | 'info' | 'err' } | null = null;
+let toastTimer: number | null = null;
+
+function showToast(text: string, kind: 'ok' | 'info' | 'err' = 'info', durationMs = 3800): void {
+  toastState = { text, kind };
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastState = null;
+    toastTimer = null;
+    render();
+  }, durationMs);
+  render();
+}
 
 // Лёгкий плеер предпрослушивания в поиске (не затрагивает офлайн-медиатеку)
 const previewAudio = document.createElement('audio');
@@ -239,11 +261,23 @@ async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
 
 async function handleImportFiles(fileList: FileList | null): Promise<void> {
   if (!fileList || fileList.length === 0) return;
+  let added = 0;
+  let duplicates = 0;
   for (const file of Array.from(fileList)) {
+    const sha256 = await computeBlobSha256(file);
+    if (sha256) {
+      const existing = await storage.findTrackBySha256(sha256);
+      if (existing) {
+        duplicates++;
+        diagLog.log('OPFS', `Импорт: дубль по SHA-256 пропущен ("${file.name}" = "${existing.title}")`);
+        continue;
+      }
+    }
     const id = crypto.randomUUID ? crypto.randomUUID() : `imp-${Date.now()}-${Math.random()}`;
     const { artist, title } = parseFileName(file.name);
     await storage.saveAudioFile(file, {
       id,
+      sha256,
       title,
       artist,
       album: 'Импорт',
@@ -251,8 +285,114 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
       mimeType: guessMimeType(file),
       durationSec: 0,
     });
+    added++;
   }
   await refreshLibrary(true);
+  if (duplicates > 0 && added === 0) {
+    showToast(`Пропущено дублей по SHA-256: ${duplicates}`, 'info');
+  } else if (duplicates > 0) {
+    showToast(`Добавлено: ${added}, пропущено дублей (SHA-256): ${duplicates}`, 'ok');
+  } else if (added > 0) {
+    showToast(`Импортировано треков: ${added}`, 'ok');
+  }
+}
+
+async function handleExportTrack(trackId: string): Promise<void> {
+  const track = tracks.find((t) => t.id === trackId);
+  if (!track) return;
+  try {
+    const outcome = await exportTrackToFiles(track, storage);
+    if (outcome === 'shared') {
+      showToast(`«${track.title}» передан в «Файлы»`, 'ok');
+    } else if (outcome === 'downloaded') {
+      showToast(`«${track.title}» скачан`, 'ok');
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    diagLog.log('ERROR', `Экспорт трека ошибка: ${msg}`);
+    showToast(`Ошибка экспорта: ${msg}`, 'err');
+  }
+}
+
+async function handleFullBackup(): Promise<void> {
+  if (backupBusy) return;
+  backupBusy = true;
+  backupStatus = 'Подготовка бэкапа...';
+  render();
+  try {
+    const res = await exportFullLibraryBackup(storage, (stage) => {
+      backupStatus = stage;
+      const el = document.getElementById('backup-status-text');
+      if (el) el.textContent = stage;
+    });
+    if (res.outcome === 'cancelled') {
+      showToast('Сохранение бэкапа отменено', 'info');
+    } else {
+      showToast(`Бэкап готов: ${res.tracksCount} треков (${formatBytes(res.sizeBytes)})`, 'ok', 4500);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    diagLog.log('ERROR', `Полный бэкап ошибка: ${msg}`);
+    showToast(`Ошибка бэкапа: ${msg}`, 'err', 4500);
+  } finally {
+    backupBusy = false;
+    backupStatus = null;
+    render();
+  }
+}
+
+async function handlePlaylistsJsonBackup(): Promise<void> {
+  if (backupBusy) return;
+  backupBusy = true;
+  backupStatus = 'Экспорт playlists-backup.json...';
+  render();
+  try {
+    const outcome = await exportPlaylistsJsonBackup(storage);
+    if (outcome !== 'cancelled') {
+      showToast('Файл playlists-backup.json сохранён', 'ok');
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    diagLog.log('ERROR', `Экспорт playlists-backup.json ошибка: ${msg}`);
+    showToast(`Ошибка экспорта JSON: ${msg}`, 'err');
+  } finally {
+    backupBusy = false;
+    backupStatus = null;
+    render();
+  }
+}
+
+async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
+  if (!fileList || fileList.length === 0 || backupBusy) return;
+  backupBusy = true;
+  backupStatus = 'Чтение файлов бэкапа...';
+  render();
+  try {
+    const summary = await restoreFromBackupFiles(Array.from(fileList), storage, (stage) => {
+      backupStatus = stage;
+      const el = document.getElementById('backup-status-text');
+      if (el) el.textContent = stage;
+    });
+    await refreshLibrary(true);
+    const parts: string[] = [];
+    if (summary.restoredTracks > 0) parts.push(`треков +${summary.restoredTracks}`);
+    if (summary.restoredPlaylists > 0) parts.push(`плейлистов: ${summary.restoredPlaylists}`);
+    if (summary.skippedDuplicates > 0) parts.push(`дублей пропущено: ${summary.skippedDuplicates}`);
+    if (summary.failedFiles > 0) parts.push(`ошибок: ${summary.failedFiles}`);
+    showToast(
+      parts.length > 0 ? `Восстановлено: ${parts.join(', ')}` : 'Новых данных для восстановления не найдено',
+      summary.failedFiles > 0 ? 'info' : 'ok',
+      5000
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    diagLog.log('ERROR', `Восстановление ошибка: ${msg}`);
+    showToast(`Ошибка восстановления: ${msg}`, 'err', 4500);
+  } finally {
+    backupBusy = false;
+    backupStatus = null;
+    render();
+  }
 }
 
 async function searchProviderWithTimeout(
@@ -331,7 +471,7 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
   render();
 
   try {
-    await downloadCandidateToLibrary(candidate, provider, sourceConfig, storage, (p) => {
+    const result = await downloadCandidateToLibrary(candidate, provider, sourceConfig, storage, (p) => {
       const label = p.percent !== null ? `${p.percent}%` : formatBytes(p.loadedBytes);
       downloadProgressMap.set(candidate.id, label);
       const btn = document.querySelector<HTMLButtonElement>(`[data-dl-id="${CSS.escape(candidate.id)}"]`);
@@ -339,6 +479,9 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
     });
     downloadProgressMap.delete(candidate.id);
     await refreshLibrary(true);
+    if (result.duplicate) {
+      showToast(`Уже в медиатеке (дубль SHA-256): «${result.track.title}»`, 'info');
+    }
   } catch (err) {
     downloadProgressMap.delete(candidate.id);
     searchError = `Не удалось скачать "${candidate.title}": ${err instanceof Error ? err.message : String(err)}`;
@@ -409,6 +552,7 @@ function renderLibraryTab(): string {
                         <div class="track-sub">${esc(t.artist)} · ${t.durationSec ? formatTime(t.durationSec) + ' · ' : ''}${formatBytes(t.sizeBytes)}</div>
                       </div>
                       <div class="track-actions">
+                        <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться">📤</button>
                         <button class="sm" data-open-pl="${t.id}" title="Добавить в плейлист">+ Плейлист</button>
                         <button class="sm danger" data-del-track="${t.id}" title="Удалить">✕</button>
                       </div>
@@ -456,6 +600,7 @@ function renderPlaylistsTab(): string {
                           <div class="track-sub">${esc(t.artist)}</div>
                         </div>
                         <div class="track-actions">
+                          <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться">📤</button>
                           <button class="sm" data-rm-from-pl="${t.id}" title="Убрать из плейлиста">Убрать</button>
                         </div>
                       </div>
@@ -609,7 +754,10 @@ function renderNowPlayingSheet(): string {
           <button id="np-next">⏭</button>
           <button class="sm ${playerState.repeat !== 'off' ? 'toggle-on' : ''}" id="np-repeat">${repeatLabel}</button>
         </div>
-        <button id="np-add-pl" style="width:100%">+ Добавить в плейлист</button>
+        <div class="input-row">
+          <button id="np-add-pl" style="flex:1">+ В плейлист</button>
+          <button id="np-export-track" style="flex:1">📤 В «Файлы»</button>
+        </div>
       </div>
     </div>
   `;
@@ -675,6 +823,22 @@ function renderSettingsModal(): string {
           <button id="cfg-save" class="primary">Сохранить настройки</button>
         </div>
 
+        <div class="card" style="display:flex;flex-direction:column;gap:10px">
+          <strong style="font-size:14px">Бэкап и защита коллекции (iCloud Drive / Файлы)</strong>
+          <div style="font-size:12px;color:var(--muted);line-height:1.4">
+            Полный бэкап упаковывает треки, обложки и <code>playlists-backup.json</code> в ZIP-архив для iOS «Файлы». При восстановлении и импорте дубли автоматически пропускаются по SHA-256.
+          </div>
+          ${backupStatus ? `<div id="backup-status-text" class="banner">${esc(backupStatus)}</div>` : ''}
+          <div class="action-bar">
+            <button id="btn-backup-full" class="primary" ${backupBusy || tracks.length === 0 ? 'disabled' : ''}>📦 Полный бэкап (.zip)</button>
+            <button id="btn-backup-json" ${backupBusy ? 'disabled' : ''}>📋 playlists-backup.json</button>
+          </div>
+          <label class="file-btn ${backupBusy ? 'disabled' : ''}" for="restore-backup-input" style="width:100%">
+            📥 Восстановить из .zip / playlists-backup.json
+          </label>
+          <input id="restore-backup-input" type="file" multiple accept=".zip,.json,application/zip,application/json,audio/*,.mp3,.m4a,.wav,.flac,.aac" />
+        </div>
+
         <div class="card" style="display:flex;flex-direction:column;gap:8px;font-size:13px">
           <div>Хранилище OPFS: <b>${quota.opfsSupported ? 'OK' : 'Нет'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
           <div style="display:flex;align-items:center;justify-content:space-between">
@@ -726,6 +890,7 @@ function render(): void {
     ${renderNowPlayingSheet()}
     ${renderPlaylistPickerModal()}
     ${renderSettingsModal()}
+    ${toastState ? `<div class="toast ${toastState.kind}">${esc(toastState.text)}</div>` : ''}
   `;
 
   bindDomEvents();
@@ -808,6 +973,13 @@ function bindDomEvents(): void {
     el.addEventListener('click', () => {
       playlistModalTrackId = el.dataset.openPl || null;
       render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-export-track]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.exportTrack;
+      if (id) void handleExportTrack(id);
     });
   });
 
@@ -946,6 +1118,11 @@ function bindDomEvents(): void {
       render();
     }
   });
+  document.getElementById('np-export-track')?.addEventListener('click', () => {
+    if (playerState.currentTrack) {
+      void handleExportTrack(playerState.currentTrack.id);
+    }
+  });
 
   // Playlist picker modal
   document.getElementById('pl-modal-close')?.addEventListener('click', () => {
@@ -998,6 +1175,17 @@ function bindDomEvents(): void {
   document.getElementById('set-mode')?.addEventListener('click', () => {
     engine.setTransitionMode(playerState.transitionMode === 'pre-end' ? 'ended' : 'pre-end');
   });
+  document.getElementById('btn-backup-full')?.addEventListener('click', () => {
+    void handleFullBackup();
+  });
+  document.getElementById('btn-backup-json')?.addEventListener('click', () => {
+    void handlePlaylistsJsonBackup();
+  });
+  document.getElementById('restore-backup-input')?.addEventListener('change', (e) => {
+    const input = e.target as HTMLInputElement;
+    void handleRestoreBackup(input.files);
+    input.value = '';
+  });
 }
 
 engine.subscribe((state) => {
@@ -1028,6 +1216,10 @@ async function bootstrap(): Promise<void> {
   if (tracks.length > 0) {
     activeTab = 'library';
     render();
+    // Фоновая индексация SHA-256 для треков, скачанных до Этапа 2
+    void storage.ensureTrackHashes().then((updated) => {
+      if (updated > 0) void refreshLibrary(false);
+    });
   }
 }
 

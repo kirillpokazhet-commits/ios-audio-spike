@@ -2,6 +2,7 @@ import Dexie, { type EntityTable } from 'dexie';
 import type { IStoragePort } from '../../core/ports/IStoragePort';
 import type { LocalTrack, Playlist, StorageQuotaInfo } from '../../core/types';
 import { diagLog } from '../../core/logger';
+import { computeBlobSha256 } from '../../core/hash';
 import OpfsWorker from './opfs.worker?worker';
 
 const AUDIO_DIR = 'audio';
@@ -19,6 +20,10 @@ class MusicDatabase extends Dexie {
     });
     this.version(2).stores({
       tracks: 'id, sourceTrackId, addedAt, title, artist',
+      playlists: 'id, createdAt, name',
+    });
+    this.version(3).stores({
+      tracks: 'id, sourceTrackId, sha256, addedAt, title, artist',
       playlists: 'id, createdAt, name',
     });
   }
@@ -118,11 +123,26 @@ export class OpfsStorageAdapter implements IStoragePort {
     return list;
   }
 
+  async findTrackBySha256(sha256: string): Promise<LocalTrack | null> {
+    if (!sha256) return null;
+    const found = await this.db.tracks.where('sha256').equals(sha256).first();
+    return found ?? null;
+  }
+
   async saveAudioFile(
     file: File | Blob,
     meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'>,
     coverBlob?: Blob | null
   ): Promise<LocalTrack> {
+    const sha256 = meta.sha256 ?? (await computeBlobSha256(file));
+    if (sha256) {
+      const existing = await this.findTrackBySha256(sha256);
+      if (existing) {
+        diagLog.log('OPFS', `Дубль по SHA-256 пропущен: "${meta.artist} — ${meta.title}" (уже есть "${existing.title}")`);
+        return existing;
+      }
+    }
+
     const ext = meta.fileName.includes('.') ? meta.fileName.slice(meta.fileName.lastIndexOf('.')) : '.mp3';
     const opfsFileName = `${meta.id}${ext}`;
     const startMs = performance.now();
@@ -152,6 +172,7 @@ export class OpfsStorageAdapter implements IStoragePort {
 
     const record: LocalTrack = {
       ...meta,
+      sha256,
       opfsPath: opfsFileName,
       coverOpfsPath,
       sizeBytes,
@@ -176,23 +197,51 @@ export class OpfsStorageAdapter implements IStoragePort {
     return rawFile;
   }
 
-  async getTrackCoverUrl(track: LocalTrack): Promise<string | null> {
+  async getTrackCoverBlob(track: LocalTrack): Promise<Blob | null> {
     if (!track.coverOpfsPath) return null;
-    const cached = this.coverUrlCache.get(track.id);
-    if (cached) return cached;
-
     try {
       const root = await navigator.storage.getDirectory();
       const dir = await root.getDirectoryHandle(COVERS_DIR, { create: false });
       const handle = await dir.getFileHandle(track.coverOpfsPath, { create: false });
       const rawFile = await handle.getFile();
-      const typed = rawFile.type ? rawFile : new File([rawFile], track.coverOpfsPath, { type: 'image/jpeg' });
-      const url = URL.createObjectURL(typed);
-      this.coverUrlCache.set(track.id, url);
-      return url;
+      return rawFile.type ? rawFile : new File([rawFile], track.coverOpfsPath, { type: 'image/jpeg' });
     } catch {
       return null;
     }
+  }
+
+  async getTrackCoverUrl(track: LocalTrack): Promise<string | null> {
+    if (!track.coverOpfsPath) return null;
+    const cached = this.coverUrlCache.get(track.id);
+    if (cached) return cached;
+
+    const typed = await this.getTrackCoverBlob(track);
+    if (!typed) return null;
+    const url = URL.createObjectURL(typed);
+    this.coverUrlCache.set(track.id, url);
+    return url;
+  }
+
+  async ensureTrackHashes(): Promise<number> {
+    const all = await this.db.tracks.toArray();
+    let updated = 0;
+    for (const track of all) {
+      if (track.sha256) continue;
+      try {
+        const file = await this.getTrackPlayableFile(track);
+        const sha256 = await computeBlobSha256(file);
+        if (sha256) {
+          await this.db.tracks.update(track.id, { sha256 });
+          updated++;
+        }
+      } catch {
+        // Файл отсутствует или недоступен — пропускаем
+      }
+    }
+    if (updated > 0) {
+      diagLog.log('OPFS', `Вычислен SHA-256 для ${updated} существующих треков`);
+    }
+    return updated;
   }
 
   async deleteTrack(trackId: string): Promise<void> {
@@ -251,6 +300,11 @@ export class OpfsStorageAdapter implements IStoragePort {
     };
     await this.db.playlists.put(pl);
     return pl;
+  }
+
+  async upsertPlaylist(playlist: Playlist): Promise<Playlist> {
+    await this.db.playlists.put(playlist);
+    return playlist;
   }
 
   async deletePlaylist(playlistId: string): Promise<void> {
