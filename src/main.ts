@@ -785,9 +785,9 @@ function renderNowPlayingSheet(): string {
           <div style="font-size:14px;color:var(--muted);margin-top:3px">${esc(cur.artist)}</div>
         </div>
         <div class="scrubber-row">
-          <span>${formatTime(playerState.currentTime)}</span>
+          <span id="np-time-cur">${formatTime(playerState.currentTime)}</span>
           <input id="np-scrubber" aria-label="Позиция воспроизведения" type="range" min="0" max="${maxDur}" step="0.5" value="${curVal}" />
-          <span>${formatTime(playerState.duration)}</span>
+          <span id="np-time-dur">${formatTime(playerState.duration)}</span>
         </div>
         <div class="np-controls">
           <button class="sm ${playerState.shuffle ? 'toggle-on' : ''}" id="np-shuffle" aria-label="Перемешать" aria-pressed="${playerState.shuffle}">${icon('shuffle')}</button>
@@ -1240,18 +1240,49 @@ function bindDomEvents(): void {
   });
 }
 
+function updateProgressDomOnly(state: PlayerStateSnapshot): void {
+  const miniBar = document.querySelector<HTMLElement>('.mini-progress > span');
+  if (miniBar && state.duration > 0) {
+    miniBar.style.width = `${Math.min(100, (state.currentTime / state.duration) * 100)}%`;
+  }
+  const scrubber = document.getElementById('np-scrubber') as HTMLInputElement | null;
+  if (scrubber) {
+    const maxDur = state.duration > 0 ? state.duration : 100;
+    scrubber.max = String(maxDur);
+    scrubber.value = String(Math.min(state.currentTime, maxDur));
+  }
+  const curEl = document.getElementById('np-time-cur');
+  if (curEl) curEl.textContent = formatTime(state.currentTime);
+  const durEl = document.getElementById('np-time-dur');
+  if (durEl) durEl.textContent = formatTime(state.duration);
+}
+
 engine.subscribe((state) => {
   if (state.status === 'playing' && previewCandidateId) {
     stopPreview();
   }
+  const prev = playerState;
   playerState = state;
-  // Не перерисовываем целиком во время ввода текста в поиске/фильтре, обновляем только прогресс-бар
+
+  const onlyTimeChanged =
+    prev.status === state.status &&
+    prev.currentTrack?.id === state.currentTrack?.id &&
+    prev.currentIndex === state.currentIndex &&
+    prev.shuffle === state.shuffle &&
+    prev.repeat === state.repeat &&
+    prev.transitionMode === state.transitionMode &&
+    prev.queueLength === state.queueLength &&
+    prev.errorMessage === state.errorMessage;
+
+  if (onlyTimeChanged) {
+    updateProgressDomOnly(state);
+    return;
+  }
+
+  // Не перерисовываем целиком во время ввода текста в поиске/фильтре
   const activeEl = document.activeElement;
   if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT')) {
-    const miniBar = document.querySelector<HTMLElement>('.mini-progress > span');
-    if (miniBar && state.duration > 0) {
-      miniBar.style.width = `${Math.min(100, (state.currentTime / state.duration) * 100)}%`;
-    }
+    updateProgressDomOnly(state);
     return;
   }
   render();
