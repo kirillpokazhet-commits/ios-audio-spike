@@ -7,9 +7,9 @@ const UA =
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Personal-Token');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range, X-Personal-Token');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type, Content-Range, Accept-Ranges');
 }
 
 function decodeHtmlEntities(str) {
@@ -36,8 +36,8 @@ function parseImusicTracks(html, baseOrigin) {
     const mp3Match = block.match(/data-mp3="([^"]+)"/i);
     const durMatch = block.match(/data-duration="(\d+)"/i);
     const imgMatch = block.match(/<img[^>]+src="([^"]+)"/i);
-    const artistMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<b><a[^>]*>([\s\S]*?)<\/a><\/b>/i);
-    const titleMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<em><a[^>]*>([\s\S]*?)<\/a><\/em>/i);
+    const artistMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<b>([\s\S]*?)<\/b>/i);
+    const titleMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<em>([\s\S]*?)<\/em>/i);
 
     if (!idMatch || !mp3Match) continue;
 
@@ -58,6 +58,13 @@ function parseImusicTracks(html, baseOrigin) {
       downloadUrl: mp3Path.startsWith('http') ? mp3Path : `${baseOrigin}${mp3Path}`,
     });
   }
+
+  // Ставим прямые рабочие play_mp3.php треки выше резервных play_song3.php
+  tracks.sort((a, b) => {
+    const aDirect = a.downloadUrl.includes('play_mp3.php') ? 0 : 1;
+    const bDirect = b.downloadUrl.includes('play_mp3.php') ? 0 : 1;
+    return aDirect - bDirect;
+  });
 
   return tracks;
 }
@@ -131,26 +138,32 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      const upstream = await fetch(target, {
-        headers: {
-          'User-Agent': UA,
-          Referer: `${baseOrigin}/`,
-        },
-      });
+      const upstreamHeaders = {
+        'User-Agent': UA,
+        Referer: `${baseOrigin}/`,
+      };
+      if (req.headers.range) {
+        upstreamHeaders.Range = String(req.headers.range);
+      }
+
+      const upstream = await fetch(target, { headers: upstreamHeaders });
 
       if (!upstream.ok || !upstream.body) {
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: `Download HTTP ${upstream.status}` }));
+        res.end(JSON.stringify({ error: `Источник вернул HTTP ${upstream.status} (файл недоступен на сервере донора)` }));
         return;
       }
 
       const headers = {
         'Content-Type': upstream.headers.get('content-type') || 'audio/mpeg',
+        'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
       };
       const len = upstream.headers.get('content-length');
       if (len) headers['Content-Length'] = len;
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) headers['Content-Range'] = contentRange;
 
-      res.writeHead(200, headers);
+      res.writeHead(upstream.status === 206 ? 206 : 200, headers);
       const reader = upstream.body.getReader();
       while (true) {
         const { done, value } = await reader.read();

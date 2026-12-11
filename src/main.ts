@@ -54,6 +54,73 @@ let playlistModalTrackId: string | null = null;
 let showNowPlaying = false;
 let showSettings = false;
 
+// Лёгкий плеер предпрослушивания в поиске (не затрагивает офлайн-медиатеку)
+const previewAudio = document.createElement('audio');
+previewAudio.preload = 'none';
+previewAudio.setAttribute('playsinline', '');
+let previewCandidateId: string | null = null;
+let previewState: 'idle' | 'loading' | 'playing' = 'idle';
+
+function stopPreview(): void {
+  if (previewCandidateId === null && previewState === 'idle') return;
+  previewAudio.pause();
+  previewAudio.removeAttribute('src');
+  previewAudio.load();
+  previewCandidateId = null;
+  previewState = 'idle';
+}
+
+previewAudio.addEventListener('playing', () => {
+  previewState = 'playing';
+  render();
+});
+
+previewAudio.addEventListener('ended', () => {
+  stopPreview();
+  render();
+});
+
+previewAudio.addEventListener('error', () => {
+  if (previewCandidateId) {
+    searchError = 'Не удалось воспроизвести превью этого трека (источник не отдал файл). Попробуйте другой вариант.';
+    stopPreview();
+    render();
+  }
+});
+
+async function handleTogglePreview(candidate: ExternalTrackCandidate): Promise<void> {
+  if (previewCandidateId === candidate.id) {
+    stopPreview();
+    render();
+    return;
+  }
+
+  const provider = providers.find((p) => p.id === candidate.sourceId);
+  if (!provider) return;
+
+  // Ставим на паузу офлайн-плеер, если он сейчас играет
+  if (playerState.status === 'playing') {
+    await engine.togglePlayPause();
+  }
+
+  stopPreview();
+  searchError = null;
+  previewCandidateId = candidate.id;
+  previewState = 'loading';
+  render();
+
+  try {
+    const streamUrl = provider.buildDownloadRequestUrl(candidate, sourceConfig);
+    previewAudio.src = streamUrl;
+    previewAudio.load();
+    await previewAudio.play();
+  } catch (err) {
+    searchError = `Не удалось прослушать "${candidate.title}": ${err instanceof Error ? err.message : 'файл недоступен на источнике'}`;
+    stopPreview();
+    render();
+  }
+}
+
 function loadConfig(): SourceConfig {
   let cfg: SourceConfig = { relayUrl: '', imusicOrigin: 'https://two.imusic.fm' };
   try {
@@ -397,8 +464,10 @@ function renderSearchTab(): string {
           .map((c) => {
             const local = findLocalBySourceId(c.id);
             const prog = downloadProgressMap.get(c.id);
+            const isPreviewing = previewCandidateId === c.id;
+            const previewBtnText = isPreviewing ? (previewState === 'loading' ? '⏳' : '⏹') : '▶';
             return `
-              <div class="track-row">
+              <div class="track-row ${isPreviewing ? 'playing' : ''}">
                 <div class="cover">${c.coverUrl ? `<img src="${esc(c.coverUrl)}" alt="" loading="lazy" />` : '🎵'}</div>
                 <div class="track-meta">
                   <div class="track-title">${esc(c.title)}</div>
@@ -409,9 +478,12 @@ function renderSearchTab(): string {
                     local
                       ? `<button class="sm ok" data-play-local-id="${local.id}">▶</button>
                          <button class="sm" data-open-pl="${local.id}">+ Плейлист</button>`
-                      : prog
-                        ? `<button class="sm primary" data-dl-id="${esc(c.id)}" disabled>${esc(prog)}</button>`
-                        : `<button class="sm primary" data-dl-id="${esc(c.id)}">⬇ Скачать</button>`
+                      : `<button class="sm ${isPreviewing ? 'ok' : ''}" data-preview-id="${esc(c.id)}" title="Прослушать до скачивания">${previewBtnText}</button>
+                         ${
+                           prog
+                             ? `<button class="sm primary" data-dl-id="${esc(c.id)}" disabled>${esc(prog)}</button>`
+                             : `<button class="sm primary" data-dl-id="${esc(c.id)}">⬇ Скачать</button>`
+                         }`
                   }
                 </div>
               </div>
@@ -747,6 +819,14 @@ function bindDomEvents(): void {
     void handleSearch();
   });
 
+  document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.previewId;
+      const cand = searchResults.find((c) => c.id === id);
+      if (cand) void handleTogglePreview(cand);
+    });
+  });
+
   document.querySelectorAll<HTMLElement>('[data-dl-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = btn.dataset.dlId;
@@ -854,6 +934,9 @@ function bindDomEvents(): void {
 }
 
 engine.subscribe((state) => {
+  if (state.status === 'playing' && previewCandidateId) {
+    stopPreview();
+  }
   playerState = state;
   // Не перерисовываем целиком во время ввода текста в поиске/фильтре, обновляем только прогресс-бар
   const activeEl = document.activeElement;

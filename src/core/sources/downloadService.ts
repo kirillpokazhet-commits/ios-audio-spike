@@ -25,7 +25,14 @@ export async function downloadCandidateToLibrary(
 
   const res = await fetch(url);
   if (!res.ok) {
-    throw new Error(`Ошибка загрузки HTTP ${res.status}`);
+    let serverMsg = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson?.error) serverMsg = errJson.error;
+    } catch {
+      // ignore non-json error
+    }
+    throw new Error(serverMsg);
   }
 
   const totalBytes = Number(res.headers.get('content-length') || 0);

@@ -11,9 +11,9 @@ const UA =
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-Personal-Token',
-  'Access-Control-Expose-Headers': 'Content-Length, Content-Type',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Range, X-Personal-Token',
+  'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Range, Accept-Ranges',
 };
 
 function decodeHtmlEntities(str) {
@@ -40,8 +40,8 @@ function parseImusicTracks(html, baseOrigin) {
     const mp3Match = block.match(/data-mp3="([^"]+)"/i);
     const durMatch = block.match(/data-duration="(\d+)"/i);
     const imgMatch = block.match(/<img[^>]+src="([^"]+)"/i);
-    const artistMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<b><a[^>]*>([\s\S]*?)<\/a><\/b>/i);
-    const titleMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<em><a[^>]*>([\s\S]*?)<\/a><\/em>/i);
+    const artistMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<b>([\s\S]*?)<\/b>/i);
+    const titleMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<em>([\s\S]*?)<\/em>/i);
 
     if (!idMatch || !mp3Match) continue;
 
@@ -62,6 +62,12 @@ function parseImusicTracks(html, baseOrigin) {
       downloadUrl: mp3Path.startsWith('http') ? mp3Path : `${baseOrigin}${mp3Path}`,
     });
   }
+
+  tracks.sort((a, b) => {
+    const aDirect = a.downloadUrl.includes('play_mp3.php') ? 0 : 1;
+    const bDirect = b.downloadUrl.includes('play_mp3.php') ? 0 : 1;
+    return aDirect - bDirect;
+  });
 
   return tracks;
 }
@@ -112,19 +118,27 @@ export default {
         return Response.json({ error: 'Invalid URL' }, { status: 400, headers: CORS_HEADERS });
       }
 
-      const upstream = await fetch(target, {
-        headers: { 'User-Agent': UA, Referer: `${baseOrigin}/` },
-      });
+      const upstreamHeaders = { 'User-Agent': UA, Referer: `${baseOrigin}/` };
+      const rangeHeader = request.headers.get('Range');
+      if (rangeHeader) upstreamHeaders.Range = rangeHeader;
+
+      const upstream = await fetch(target, { headers: upstreamHeaders });
       if (!upstream.ok) {
-        return Response.json({ error: `Download HTTP ${upstream.status}` }, { status: 502, headers: CORS_HEADERS });
+        return Response.json(
+          { error: `Источник вернул HTTP ${upstream.status} (файл недоступен на сервере донора)` },
+          { status: 502, headers: CORS_HEADERS }
+        );
       }
 
       const headers = new Headers(CORS_HEADERS);
       headers.set('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
+      headers.set('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
       const len = upstream.headers.get('content-length');
       if (len) headers.set('Content-Length', len);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) headers.set('Content-Range', contentRange);
 
-      return new Response(upstream.body, { status: 200, headers });
+      return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
     }
 
     return Response.json({ error: 'Not found' }, { status: 404, headers: CORS_HEADERS });
