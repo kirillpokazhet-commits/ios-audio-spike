@@ -43,6 +43,9 @@ export async function downloadCandidateToLibrary(
 
   const totalBytes = Number(res.headers.get('content-length') || 0);
   const contentType = res.headers.get('content-type') || 'audio/mpeg';
+  if (contentType.toLowerCase().includes('text/html')) {
+    throw new Error('Источник вернул HTML-страницу вместо аудиофайла. Попробуйте другой вариант.');
+  }
 
   let audioBlob: Blob;
   if (res.body && typeof res.body.getReader === 'function') {

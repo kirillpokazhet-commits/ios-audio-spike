@@ -173,7 +173,7 @@ export default {
     }
 
     if (reqUrl.pathname === '/api/imusic/download') {
-      const target = reqUrl.searchParams.get('url') || '';
+      let target = reqUrl.searchParams.get('url') || '';
       if (!target || !isAllowedHost(target, baseOrigin)) {
         return Response.json({ error: 'Invalid URL' }, { status: 400, headers: CORS_HEADERS });
       }
@@ -182,10 +182,54 @@ export default {
       const rangeHeader = request.headers.get('Range');
       if (rangeHeader) upstreamHeaders.Range = rangeHeader;
 
-      const upstream = await fetch(target, { headers: upstreamHeaders });
-      if (!upstream.ok) {
+      let upstream = await fetch(target, { headers: upstreamHeaders, redirect: 'manual' });
+
+      // Если two.imusic.fm вернул /#wrong_hash (из-за смены исходящего IP Cloudflare между /search и /download),
+      // переполучаем свежий hash в рамках этого же запуска Worker
+      const loc1 = upstream.headers.get('location') || '';
+      if ((upstream.status >= 300 && upstream.status < 400 && loc1.includes('wrong_hash')) || target.includes('play_song3.php') && (upstream.headers.get('content-type') || '').includes('text/html') && upstream.status === 200) {
+        try {
+          const parsedTarget = new URL(target);
+          const tid = parsedTarget.searchParams.get('id') || '';
+          const q = `${parsedTarget.searchParams.get('artist') || ''} ${parsedTarget.searchParams.get('title') || ''}`.trim();
+          if (tid && q) {
+            const refreshRes = await fetch(`${baseOrigin}/search/${encodeURIComponent(q)}/`, {
+              headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
+            });
+            if (refreshRes.ok) {
+              const freshTracks = parseImusicTracks(await refreshRes.text(), baseOrigin);
+              const matched = freshTracks.find((t) => t.id === `imusic:${tid}`);
+              if (matched && matched.downloadUrl && isAllowedHost(matched.downloadUrl, baseOrigin)) {
+                target = matched.downloadUrl;
+                upstream = await fetch(target, { headers: upstreamHeaders, redirect: 'manual' });
+              }
+            }
+          }
+        } catch {
+          // ignore refresh error
+        }
+      }
+
+      // Если есть валидный редирект (например, на cdn-m.imusic.fm) — переходим по нему
+      if (upstream.status >= 300 && upstream.status < 400) {
+        const redirectLoc = upstream.headers.get('location') || '';
+        if (!redirectLoc || redirectLoc.includes('wrong_hash')) {
+          return Response.json(
+            { error: 'Источник iMusic отклонил ссылку (wrong_hash). Попробуйте другой вариант трека.' },
+            { status: 502, headers: CORS_HEADERS }
+          );
+        }
+        const resolvedUrl = new URL(redirectLoc, target).toString();
+        if (!isAllowedHost(resolvedUrl, baseOrigin)) {
+          return Response.json({ error: 'Недопустимый редирект источника' }, { status: 502, headers: CORS_HEADERS });
+        }
+        upstream = await fetch(resolvedUrl, { headers: upstreamHeaders });
+      }
+
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!upstream.ok || ct.includes('text/html') || ct.includes('text/plain')) {
         return Response.json(
-          { error: `Источник вернул HTTP ${upstream.status} (файл недоступен на сервере донора)` },
+          { error: `Источник iMusic не отдал аудиофайл (HTTP ${upstream.status}). Попробуйте другой вариант в списке.` },
           { status: 502, headers: CORS_HEADERS }
         );
       }

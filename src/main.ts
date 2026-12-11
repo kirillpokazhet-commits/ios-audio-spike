@@ -148,7 +148,12 @@ async function handleTogglePreview(candidate: ExternalTrackCandidate): Promise<v
     previewAudio.load();
     await previewAudio.play();
   } catch (err) {
-    searchError = `Не удалось прослушать "${candidate.title}": ${err instanceof Error ? err.message : 'файл недоступен на источнике'}`;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const friendly =
+      rawMsg.includes('not supported') || rawMsg.includes('NotSupportedError')
+        ? 'источник не отдал аудиофайл (попробуйте другой вариант в списке)'
+        : rawMsg || 'файл недоступен на источнике';
+    searchError = `Не удалось прослушать "${candidate.title}": ${friendly}`;
     stopPreview();
     render();
   }
