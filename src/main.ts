@@ -57,11 +57,23 @@ let selectedProviderId = 'all';
 let tracks: LocalTrack[] = [];
 let playlists: Playlist[] = [];
 let coverUrls = new Map<string, string>();
+const coverColors = new Map<string, string>();
 let quota: StorageQuotaInfo = { usageBytes: 0, quotaBytes: 0, persisted: false, opfsSupported: false };
 let playerState: PlayerStateSnapshot = engine.getState();
 let logs: DiagnosticLogEntry[] = diagLog.getEntries();
 
 let libraryFilter = '';
+const SORT_KEY = 'gem_music_library_sort_v1';
+const sortOptions = { recent: 'Недавние', title: 'По названию (А–Я)', artist: 'По исполнителю (А–Я)' };
+type LibrarySort = keyof typeof sortOptions;
+const collator = new Intl.Collator('ru', { sensitivity: 'base', numeric: true });
+let librarySort: LibrarySort = 'recent';
+try {
+  const saved = localStorage.getItem(SORT_KEY);
+  if (saved === 'title' || saved === 'artist') librarySort = saved;
+} catch {
+  // В приватном режиме выбор может быть доступен только до перезагрузки.
+}
 let searchQuery = '';
 let searchResults: ExternalTrackCandidate[] = [];
 let isSearching = false;
@@ -69,9 +81,12 @@ let searchError: string | null = null;
 let downloadProgressMap = new Map<string, string>();
 
 let playlistModalTrackId: string | null = null;
+let trackMenuId: string | null = null;
+let showQueue = false;
 let showNowPlaying = false;
 let showSettings = false;
 let backupBusy = false;
+let updatingApp = false;
 let backupStatus: string | null = null;
 let toastState: { text: string; kind: 'ok' | 'info' | 'err' } | null = null;
 let toastTimer: number | null = null;
@@ -505,6 +520,14 @@ function getPlaylistTracks(pl: Playlist): LocalTrack[] {
 }
 
 const icons = {
+  more: '<g fill="currentColor" stroke="none"><circle cx="4" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="20" cy="12" r="1.9"/></g>',
+  queue: '<path d="M3 5h18M3 12h8M3 19h8"/><path d="m15 10 6 5-6 5Z" fill="currentColor"/>',
+  playNext: '<path d="M3 12h18M3 18h18M3 3l6 3-6 3Z M13 6h8"/>',
+  queueEnd: '<path d="M3 5h18M3 11h18M3 18h8m6.5-3.5v7M14 18h7"/>',
+  sort: '<path d="M3 5h12M3 11h8M3 17h5m10-8v12m-4-4 4 4 4-4"/>',
+  edit: '<path d="m4 15 12-12a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1Zm10-10 5 5"/>',
+  remove: '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
+  refresh: '<path d="M20 10a8.5 8.5 0 1 0-.6 6M20 4v6h-6"/>',
   note: '<path fill="currentColor" stroke="none" d="M20 2.9c0-.9-.6-1.3-1.5-1.1L7.7 4c-.8.2-1.2.6-1.2 1.5v10.1l-2.7.6C.1 17 .6 22.4 5 21.7c2.4-.4 3.2-1.8 3.2-4.1V9l10.1-2.1v6.6l-2.7.6c-3.8.9-3.1 6.3 1.2 5.5 2.4-.4 3.2-1.8 3.2-4.1Z"/>',
   folder: '<path d="M2 7V5.8C2 4.8 2.8 4 3.8 4H9l2.5 2.5h8.7c1 0 1.8.8 1.8 1.8v9.9c0 1-.8 1.8-1.8 1.8H3.8c-1 0-1.8-.8-1.8-1.8ZM2 9.5h20"/>',
   search: '<circle cx="10.3" cy="10.3" r="7.6"/><path d="m16 16 5.5 5.5"/>',
@@ -540,11 +563,19 @@ function renderCover(track: LocalTrack | null): string {
   return url ? `<img src="${url}" alt="" />` : icon('note');
 }
 
-function renderLibraryTab(): string {
+function getLibraryTracks(): LocalTrack[] {
   const q = libraryFilter.trim().toLowerCase();
   const visible = q
     ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q))
-    : tracks;
+    : [...tracks];
+  const sort = librarySort;
+  return visible.sort((a, b) => sort === 'recent'
+    ? b.addedAt - a.addedAt
+    : collator.compare(a[sort], b[sort]) || collator.compare(a.title, b.title));
+}
+
+function renderLibraryTab(): string {
+  const visible = getLibraryTracks();
 
   return `
     <div class="page">
@@ -561,7 +592,14 @@ function renderLibraryTab(): string {
       <div class="input-row library-tools">
         ${
           tracks.length > 0
-            ? `<input id="lib-filter" class="text-input" type="search" placeholder="Фильтр по скачанным (${tracks.length})..." value="${esc(libraryFilter)}" />`
+            ? `<input id="lib-filter" class="text-input" type="search" placeholder="Фильтр (${tracks.length})" aria-label="Фильтр по скачанным" value="${esc(libraryFilter)}" />
+               <label class="sort-picker" title="${sortOptions[librarySort]}">
+                 ${icon('sort')}
+                 <select id="lib-sort" aria-label="Сортировка">
+                   ${Object.entries(sortOptions).map(([value, label]) =>
+                     `<option value="${value}" ${librarySort === value ? 'selected' : ''}>${label}</option>`).join('')}
+                 </select>
+               </label>`
             : ''
         }
         <label class="file-btn" for="import-files-input">${icon('plus')} Файлы</label>
@@ -593,7 +631,7 @@ function renderLibraryTab(): string {
                       <div class="track-actions">
                         <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться" aria-label="Поделиться">${icon('share')}</button>
                         <button class="sm" data-open-pl="${t.id}" title="Добавить в плейлист" aria-label="Добавить в плейлист">${icon('addPlaylist')}</button>
-                        <button class="sm danger" data-del-track="${t.id}" title="Удалить" aria-label="Удалить трек">${icon('trash')}</button>
+                        <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
                       </div>
                     </div>
                   `;
@@ -615,11 +653,18 @@ function renderPlaylistsTab(): string {
     const plTracks = getPlaylistTracks(pl);
     return `
       <div class="page playlist-detail">
-        <div class="action-bar" style="align-items:center">
+        <div class="action-bar playlist-title">
           <button id="btn-pl-back" class="sm">${icon('back')} Назад</button>
           <strong style="font-size:17px;flex:1">${esc(pl.name)} (${plTracks.length})</strong>
-          ${!pl.isSystem ? `<button id="btn-pl-delete" class="sm danger">Удалить</button>` : ''}
+          ${!pl.isSystem ? `
+            <button id="btn-pl-rename" class="sm" aria-label="Переименовать плейлист" title="Переименовать">${icon('edit')}</button>
+            <button id="btn-pl-delete" class="sm danger" aria-label="Удалить плейлист" title="Удалить">${icon('trash')}</button>` : ''}
         </div>
+        ${!pl.isSystem ? `<form id="pl-rename-form" hidden>
+          <input id="pl-rename-input" class="text-input" value="${esc(pl.name)}" aria-label="Новое название плейлиста" required />
+          <button type="submit" class="primary" aria-label="Сохранить название">${icon('check')}</button>
+          <button type="button" id="pl-rename-cancel" aria-label="Отменить">${icon('close')}</button>
+        </form>` : ''}
         <div class="action-bar">
           <button id="btn-pl-play" class="primary" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('play')} Играть</button>
           <button id="btn-pl-shuffle" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
@@ -640,7 +685,7 @@ function renderPlaylistsTab(): string {
                         </div>
                         <div class="track-actions">
                           <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться" aria-label="Поделиться">${icon('share')}</button>
-                          <button class="sm" data-rm-from-pl="${t.id}" title="Убрать из плейлиста">Убрать</button>
+                          <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
                         </div>
                       </div>
                     `;
@@ -765,6 +810,51 @@ function renderMiniPlayer(): string {
   `;
 }
 
+function applyCoverColor(sheet: HTMLElement, track: LocalTrack): void {
+  const image = sheet.querySelector<HTMLImageElement>('.np-cover img');
+  if (!image) return;
+  const cached = coverColors.get(track.id);
+  if (cached) {
+    sheet.style.setProperty('--cover-rgb', cached);
+    return;
+  }
+
+  const sample = () => {
+    if (!sheet.isConnected || !image.naturalWidth) return;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 16;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(image, 0, 0, 16, 16);
+      const pixels = ctx.getImageData(0, 0, 16, 16).data;
+      // Группируем близкие оттенки и усредняем самую частую группу.
+      const groups = new Map<number, { count: number; r: number; g: number; b: number }>();
+      let dominant = { count: 0, r: 0, g: 0, b: 0 };
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i + 3] < 128) continue;
+        const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+        const key = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
+        const group = groups.get(key) ?? { count: 0, r: 0, g: 0, b: 0 };
+        group.count++;
+        group.r += r;
+        group.g += g;
+        group.b += b;
+        groups.set(key, group);
+        if (group.count > dominant.count) dominant = group;
+      }
+      if (!dominant.count) return;
+      const color = [dominant.r, dominant.g, dominant.b].map((v) => Math.round(v / dominant.count)).join(' ');
+      coverColors.set(track.id, color);
+      sheet.style.setProperty('--cover-rgb', color);
+    } catch {
+      // Недоступная обложка не должна мешать воспроизведению.
+    }
+  };
+  if (image.complete) sample();
+  else image.addEventListener('load', sample, { once: true });
+}
+
 function renderNowPlayingSheet(): string {
   if (!showNowPlaying || !playerState.currentTrack) return '';
   const cur = playerState.currentTrack;
@@ -776,7 +866,8 @@ function renderNowPlayingSheet(): string {
     <div class="overlay" id="np-overlay">
       <div class="sheet">
         <div class="sheet-head">
-          <h2>Сейчас играет (Офлайн)</h2>
+          <h2>Сейчас играет <small>Офлайн</small></h2>
+          <button class="sm" id="np-queue" aria-haspopup="dialog">${icon('queue')} Очередь</button>
           <button class="sm" id="np-close" aria-label="Закрыть">${icon('close')}</button>
         </div>
         <div class="np-cover">${renderCover(cur)}</div>
@@ -803,6 +894,68 @@ function renderNowPlayingSheet(): string {
       </div>
     </div>
   `;
+}
+
+function queueTrackInfo(track: LocalTrack): string {
+  return `<span class="cover">${renderCover(track)}</span>
+    <span class="track-meta">
+      <span class="track-title">${esc(track.title)}</span>
+      <span class="track-sub">${esc(track.artist)}</span>
+    </span>`;
+}
+
+function renderTrackMenu(): string {
+  if (!trackMenuId) return '';
+  const track = tracks.find((t) => t.id === trackMenuId);
+  if (!track) return '';
+  return `
+    <div class="overlay" id="track-menu-overlay">
+      <div class="sheet" role="dialog" aria-label="Действия с треком">
+        <div class="sheet-head">
+          ${queueTrackInfo(track)}
+          <button id="track-menu-close" aria-label="Закрыть">${icon('close')}</button>
+        </div>
+        <div class="track-menu">
+          <button id="play-next">${icon('playNext')} Играть далее</button>
+          <button id="queue-end">${icon('queueEnd')} В конец очереди</button>
+          <button id="open-queue">${icon('queue')} Очередь</button>
+        </div>
+        ${selectedPlaylistId
+          ? `<button class="danger" data-rm-from-pl="${esc(track.id)}">${icon('remove')} Убрать из плейлиста</button>`
+          : `<button class="danger" data-del-track="${esc(track.id)}">${icon('trash')} Удалить из медиатеки</button>`}
+      </div>
+    </div>`;
+}
+
+function renderQueueSheet(): string {
+  if (!showQueue) return '';
+  const start = playerState.currentIndex + 1;
+  const upcoming = engine.getQueue().slice(start);
+  const current = playerState.currentTrack;
+  return `
+    <div class="overlay" id="queue-overlay">
+      <div class="sheet" role="dialog" aria-label="Очередь">
+        <div class="sheet-head">
+          <h2>Очередь</h2>
+          <button id="queue-close">Готово</button>
+        </div>
+        ${current ? `<div class="track-row playing">${queueTrackInfo(current)}${icon('note')}</div>` : ''}
+        ${upcoming.length ? `
+          <div class="queue-caption">Далее · ${upcoming.length}</div>
+          <div class="track-list">
+            ${upcoming.map((track, i) => `
+              <div class="track-row">
+                <button class="queue-track" data-queue-play="${start + i}">
+                  ${queueTrackInfo(track)}
+                  ${icon('play')}
+                </button>
+                <button class="queue-remove" data-queue-remove="${start + i}" aria-label="Убрать из очереди: ${esc(track.title)}">
+                  ${icon('remove')}
+                </button>
+              </div>`).join('')}
+          </div>` : '<div class="queue-caption">В очереди больше нет треков</div>'}
+      </div>
+    </div>`;
 }
 
 function renderPlaylistPickerModal(): string {
@@ -839,8 +992,39 @@ function renderPlaylistPickerModal(): string {
   `;
 }
 
+async function updateApp(): Promise<void> {
+  if (updatingApp || backupBusy) return;
+  updatingApp = true;
+  render();
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    if (registration) {
+      await registration.update();
+      // VitePWA включает skipWaiting. Не перезагружаем старую версию во время установки.
+      const worker = registration.installing ?? registration.waiting;
+      if (worker) {
+        await new Promise<void>((resolve, reject) => {
+          const check = () => {
+            if (worker.state !== 'activated' && worker.state !== 'redundant') return;
+            worker.removeEventListener('statechange', check);
+            if (worker.state === 'activated') resolve();
+            else reject(new Error('Установка не завершена'));
+          };
+          worker.addEventListener('statechange', check);
+          check();
+        });
+      }
+    }
+    window.location.reload();
+  } catch {
+    updatingApp = false;
+    showToast('Не удалось обновить приложение. Проверьте подключение к сети.', 'err');
+  }
+}
+
 function renderSettingsModal(): string {
   if (!showSettings) return '';
+  const busy = backupBusy || updatingApp;
   const logText = logs
     .slice(-40)
     .reverse()
@@ -854,6 +1038,9 @@ function renderSettingsModal(): string {
           <h2>Настройки и Диагностика</h2>
           <button class="sm" id="set-close">Закрыть</button>
         </div>
+        <button id="btn-update-app" ${busy ? 'disabled' : ''}>
+          ${updatingApp ? icon('loading') + ' Проверка обновлений…' : icon('refresh') + ' Обновить приложение'}
+        </button>
 
         <div class="card" style="display:flex;flex-direction:column;gap:10px">
           <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay):</label>
@@ -872,13 +1059,13 @@ function renderSettingsModal(): string {
           </div>
           ${backupStatus ? `<div id="backup-status-text" class="banner">${esc(backupStatus)}</div>` : ''}
           <div class="action-bar">
-            <button id="btn-backup-full" class="primary" ${backupBusy || tracks.length === 0 ? 'disabled' : ''}>${icon('archive')} Полный бэкап (.zip)</button>
-            <button id="btn-backup-json" ${backupBusy ? 'disabled' : ''}>${icon('document')} playlists-backup.json</button>
+            <button id="btn-backup-full" class="primary" ${busy || tracks.length === 0 ? 'disabled' : ''}>${icon('archive')} Полный бэкап (.zip)</button>
+            <button id="btn-backup-json" ${busy ? 'disabled' : ''}>${icon('document')} playlists-backup.json</button>
           </div>
-          <label class="file-btn ${backupBusy ? 'disabled' : ''}" for="restore-backup-input" style="width:100%">
+          <label class="file-btn ${busy ? 'disabled' : ''}" for="restore-backup-input" style="width:100%">
             ${icon('download')} Восстановить из .zip / playlists-backup.json
           </label>
-          <input id="restore-backup-input" type="file" multiple accept=".zip,.json,application/zip,application/json,audio/*,.mp3,.m4a,.wav,.flac,.aac" />
+          <input id="restore-backup-input" type="file" multiple ${busy ? 'disabled' : ''} accept=".zip,.json,application/zip,application/json,audio/*,.mp3,.m4a,.wav,.flac,.aac" />
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:8px;font-size:13px">
@@ -908,6 +1095,7 @@ function render(): void {
   // При обновлении плеера DOM создаётся заново. Анимируем только новые панели и сообщения.
   const openOverlays = new Set(Array.from(root.querySelectorAll('.overlay'), (el) => el.id));
   const previousToast = root.querySelector('.toast')?.textContent;
+  const queueScroll = root.querySelector('#queue-overlay .sheet')?.scrollTop ?? 0;
 
   root.innerHTML = `
     <header class="topbar">
@@ -934,6 +1122,8 @@ function render(): void {
     </nav>
 
     ${renderNowPlayingSheet()}
+    ${renderTrackMenu()}
+    ${renderQueueSheet()}
     ${renderPlaylistPickerModal()}
     ${renderSettingsModal()}
     ${toastState ? `<div class="toast ${toastState.kind}" role="status">${esc(toastState.text)}</div>` : ''}
@@ -944,6 +1134,10 @@ function render(): void {
   });
   const toast = root.querySelector('.toast');
   if (toast && toast.textContent !== previousToast) toast.classList.add('opening');
+  const queueSheet = root.querySelector('#queue-overlay .sheet');
+  if (queueSheet) queueSheet.scrollTop = queueScroll;
+  const playingSheet = root.querySelector<HTMLElement>('#np-overlay .sheet');
+  if (playingSheet && playerState.currentTrack) applyCoverColor(playingSheet, playerState.currentTrack);
 
   bindDomEvents();
 }
@@ -1045,7 +1239,63 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface): void {
   element.addEventListener('touchcancel', reset, { passive: true });
 }
 
+function bindQueueEvents(): void {
+  document.querySelectorAll<HTMLElement>('[data-track-menu]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      trackMenuId = btn.dataset.trackMenu ?? null;
+      render();
+    });
+  });
+
+  const closeMenu = () => {
+    trackMenuId = null;
+    render();
+  };
+  document.getElementById('track-menu-close')?.addEventListener('click', closeMenu);
+  document.getElementById('track-menu-overlay')?.addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) closeMenu();
+  });
+
+  const enqueue = (next: boolean) => {
+    const track = tracks.find((t) => t.id === trackMenuId);
+    if (!track) return;
+    trackMenuId = null;
+    showQueue = !playerState.currentTrack;
+    if (next) engine.playNext(track);
+    else engine.addToQueueEnd(track);
+    if (!showQueue) showToast(next ? 'Трек сыграет следующим' : 'Трек добавлен в конец очереди', 'ok', 1800);
+  };
+  document.getElementById('play-next')?.addEventListener('click', () => enqueue(true));
+  document.getElementById('queue-end')?.addEventListener('click', () => enqueue(false));
+
+  const openQueue = () => {
+    trackMenuId = null;
+    showQueue = true;
+    render();
+  };
+  const closeQueue = () => {
+    showQueue = false;
+    render();
+  };
+  document.getElementById('np-queue')?.addEventListener('click', openQueue);
+  document.getElementById('open-queue')?.addEventListener('click', openQueue);
+  document.getElementById('queue-close')?.addEventListener('click', closeQueue);
+  document.getElementById('queue-overlay')?.addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) closeQueue();
+  });
+  document.querySelectorAll<HTMLElement>('[data-queue-play]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      showQueue = false;
+      void engine.playIndex(Number(btn.dataset.queuePlay), 'queue');
+    });
+  });
+  document.querySelectorAll<HTMLElement>('[data-queue-remove]').forEach((btn) => {
+    btn.addEventListener('click', () => engine.removeFromQueue(Number(btn.dataset.queueRemove)));
+  });
+}
+
 function bindDomEvents(): void {
+  bindQueueEvents();
   document.querySelectorAll<HTMLElement>('.sheet').forEach((sheet) => bindSwipe(sheet, 'sheet'));
   const playlist = document.querySelector<HTMLElement>('.playlist-detail');
   if (playlist && selectedPlaylistId !== null) bindSwipe(playlist, 'playlist');
@@ -1078,15 +1328,23 @@ function bindDomEvents(): void {
 
   // Library events
   document.getElementById('btn-play-all')?.addEventListener('click', () => {
-    const q = libraryFilter.trim().toLowerCase();
-    const list = q ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)) : tracks;
-    void engine.playTracks(list, 0, false);
+    void engine.playTracks(getLibraryTracks(), 0, false);
   });
 
   document.getElementById('btn-shuffle-all')?.addEventListener('click', () => {
-    const q = libraryFilter.trim().toLowerCase();
-    const list = q ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)) : tracks;
+    const list = getLibraryTracks();
     void engine.playTracks(list, Math.floor(Math.random() * list.length), true);
+  });
+
+  document.getElementById('lib-sort')?.addEventListener('change', (e) => {
+    librarySort = (e.target as HTMLSelectElement).value as LibrarySort;
+    try {
+      localStorage.setItem(SORT_KEY, librarySort);
+    } catch {
+      showToast('Сортировка сохранится только до перезагрузки');
+      return;
+    }
+    render();
   });
 
   document.getElementById('import-files-input')?.addEventListener('change', (e) => {
@@ -1108,9 +1366,7 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-play-lib]').forEach((el) => {
     el.addEventListener('click', () => {
       const idx = Number(el.dataset.playLib);
-      const q = libraryFilter.trim().toLowerCase();
-      const list = q ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)) : tracks;
-      void engine.playTracks(list, idx, false);
+      void engine.playTracks(getLibraryTracks(), idx, false);
     });
   });
 
@@ -1118,8 +1374,15 @@ function bindDomEvents(): void {
     el.addEventListener('click', async () => {
       const id = el.dataset.delTrack;
       if (!id) return;
+      trackMenuId = null;
       if (playerState.currentTrack?.id === id) engine.stop();
       await storage.deleteTrack(id);
+      coverUrls.delete(id);
+      coverColors.delete(id);
+      const queue = engine.getQueue();
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].id === id) engine.removeFromQueue(i);
+      }
       await refreshLibrary();
     });
   });
@@ -1139,6 +1402,31 @@ function bindDomEvents(): void {
   });
 
   // Playlists events
+  const renameForm = document.querySelector<HTMLFormElement>('#pl-rename-form');
+  const renameInput = document.querySelector<HTMLInputElement>('#pl-rename-input');
+  if (renameForm && renameInput) {
+    document.getElementById('btn-pl-rename')?.addEventListener('click', () => {
+      renameForm.hidden = false;
+      renameInput.select();
+      renameInput.focus();
+    });
+    document.getElementById('pl-rename-cancel')?.addEventListener('click', () => {
+      renameForm.reset();
+      renameForm.hidden = true;
+    });
+    renameForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const name = renameInput.value.trim();
+      if (!selectedPlaylistId || !name) return renameInput.focus();
+      try {
+        await storage.renamePlaylist(selectedPlaylistId, name);
+        await refreshLibrary();
+      } catch {
+        showToast('Не удалось переименовать плейлист', 'err');
+      }
+    });
+  }
+
   document.getElementById('btn-create-pl')?.addEventListener('click', async () => {
     const input = document.getElementById('new-pl-name') as HTMLInputElement | null;
     const name = input?.value.trim();
@@ -1190,6 +1478,7 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-rm-from-pl]').forEach((el) => {
     el.addEventListener('click', async () => {
       if (!selectedPlaylistId || !el.dataset.rmFromPl) return;
+      trackMenuId = null;
       await storage.toggleTrackInPlaylist(selectedPlaylistId, el.dataset.rmFromPl);
       await refreshLibrary();
     });
@@ -1308,6 +1597,7 @@ function bindDomEvents(): void {
   });
 
   // Settings modal
+  document.getElementById('btn-update-app')?.addEventListener('click', () => void updateApp());
   document.getElementById('set-close')?.addEventListener('click', () => {
     showSettings = false;
     render();

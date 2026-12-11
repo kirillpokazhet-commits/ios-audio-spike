@@ -260,6 +260,28 @@ input[type='file'] { display: none; }
   gap: 4px;
 }
 
+.sort-picker {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  color: var(--accent);
+  background: var(--surface);
+  border-radius: 13px;
+}
+
+.sort-picker select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  font-size: 16px;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.sort-picker:focus-within { outline: 2px solid var(--accent); }
+
 .library-tools .file-btn:first-child {
   min-width: 144px;
   background: var(--soft);
@@ -416,7 +438,6 @@ input[type='file'] { display: none; }
 
 .track-actions .icon { font-size: 16px; }
 
-.track-actions [data-del-track] { color: #ff7772; }
 .track-actions [data-open-pl], .track-actions .primary { color: var(--accent); }
 .track-actions .ok { color: #49dc86; }
 
@@ -434,6 +455,69 @@ input[type='file'] { display: none; }
 .pl-card > .icon-back {
   color: #787880;
   width: 16px;
+}
+
+.playlist-title {
+  align-items: center;
+  gap: 4px;
+}
+
+.playlist-title .sm, #pl-rename-form button {
+  min-width: 44px;
+  padding-inline: 6px;
+  font-size: 16px;
+}
+
+#pl-rename-form:not([hidden]) { display: flex; gap: 8px; }
+#btn-pl-rename { color: var(--accent); }
+
+/* Track actions and playback queue */
+.track-menu {
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.track-menu button {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 14px;
+  min-height: 50px;
+  border-radius: 0;
+  background: var(--raised);
+}
+
+.track-menu button + button { border-top: 1px solid var(--line); }
+.track-menu .icon, .queue-track > .icon, #queue-overlay .playing > .icon { color: var(--accent); }
+#track-menu-close { width: 44px; }
+#track-menu-overlay .track-meta span, #queue-overlay .track-meta span { display: block; }
+
+.queue-caption {
+  margin: 4px 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+#queue-overlay .track-row { gap: 4px; }
+#queue-overlay .playing { padding-right: 16px; }
+#queue-overlay .cover { margin-right: 7px; }
+
+.queue-track, .queue-remove {
+  padding: 0;
+  background: transparent;
+}
+
+.queue-track {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  gap: 4px;
+  font-weight: 400;
+}
+
+.queue-remove {
+  width: 44px;
+  color: var(--muted);
+  font-size: 17px;
 }
 
 /* Touch gestures */
@@ -607,9 +691,30 @@ body:has(.overlay) { overflow: hidden; }
   border-radius: 50%;
 }
 
+#np-overlay h2 small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: normal;
+}
+
+#np-queue {
+  margin-left: auto;
+  gap: 5px;
+  padding: 6px 9px;
+  background: #ffffff0f;
+  border-radius: 22px;
+  color: var(--text);
+  font-size: 14px;
+}
+
 #np-overlay .sheet {
+  --muted: #d8d8de;
   max-width: 540px;
-  background-image: radial-gradient(ellipse at top, #ab405544, transparent 72%);
+  background: radial-gradient(ellipse 90% 65% at 50% 28%,
+    rgb(var(--cover-rgb, 171 64 85) / 36%), transparent) #000;
 }
 
 .np-cover {
