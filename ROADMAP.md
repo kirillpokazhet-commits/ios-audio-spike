@@ -15,8 +15,9 @@
 
 ---
 
-## Этап 1. Автономность 24/7 (\$0/мес)
-- [ ] Задеплоить `relay/cloudflare-worker.js` на бесплатный аккаунт Cloudflare (`cd relay; npx wrangler deploy`)
+## Этап 1. Автономность 24/7 (\$0/мес) — ЗАВЕРШЁН
+- [x] Задеплоить `relay/cloudflare-worker.js` на бесплатный аккаунт Cloudflare (`https://personal-music-relay.peppered-meerkat.workers.dev`)
+- [x] Прописать постоянный Cloudflare Worker адресом по умолчанию с автозаменой временных туннелей
 - [x] Добавить опциональный секретный заголовок `X-Personal-Token` (и `?token=...` для `<audio>`) для защиты личного воркера
 - [x] Добавить таймауты на каждый источник при едином поиске (5 сек для HTTP-каталогов, 10 сек для YouTube)
 

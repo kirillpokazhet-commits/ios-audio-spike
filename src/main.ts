@@ -28,6 +28,7 @@ registerSW({
 });
 
 const CONFIG_KEY = 'gem_music_source_config_v1';
+const DEFAULT_RELAY_URL = 'https://personal-music-relay.peppered-meerkat.workers.dev';
 
 const storage = new OpfsStorageAdapter();
 const engine = new Html5AudioEngine(storage);
@@ -132,16 +133,19 @@ async function handleTogglePreview(candidate: ExternalTrackCandidate): Promise<v
 }
 
 function loadConfig(): SourceConfig {
-  let cfg: SourceConfig = { relayUrl: '', relayToken: '', imusicOrigin: 'https://two.imusic.fm' };
+  let cfg: SourceConfig = { relayUrl: DEFAULT_RELAY_URL, relayToken: '', imusicOrigin: 'https://two.imusic.fm' };
   try {
     const raw = localStorage.getItem(CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SourceConfig>;
+      const savedRelay = (parsed.relayUrl || '').trim();
+      const isOldTempTunnel = savedRelay.includes('trycloudflare.com') || savedRelay.includes('lhr.life');
       cfg = {
-        relayUrl: parsed.relayUrl || '',
+        relayUrl: !savedRelay || isOldTempTunnel ? DEFAULT_RELAY_URL : savedRelay,
         relayToken: parsed.relayToken || '',
         imusicOrigin: parsed.imusicOrigin || 'https://two.imusic.fm',
       };
+      if (isOldTempTunnel || !savedRelay) saveConfig(cfg);
     }
   } catch {
     // ignore
