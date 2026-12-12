@@ -44,6 +44,57 @@ body {
   padding-bottom: calc(var(--tab-h) + var(--mini-h) + 32px + var(--safe-bottom));
 }
 
+#app:has(.auth-screen) {
+  max-width: none;
+  padding: 0;
+}
+
+.auth-screen {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: calc(24px + var(--safe-top)) 22px calc(24px + var(--safe-bottom));
+  background: radial-gradient(ellipse at 50% 38%, #291119 0, #000 65%);
+}
+
+.auth-card {
+  width: min(100%, 340px);
+  text-align: center;
+}
+
+.auth-app-icon {
+  display: block;
+  margin: 0 auto 18px;
+  border-radius: 22%;
+  box-shadow: 0 12px 40px #0009;
+}
+
+.auth-status {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+#auth-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 28px;
+  text-align: left;
+}
+
+#auth-form label, #auth-error {
+  font-size: 14px;
+}
+
+#auth-form label { color: var(--muted); }
+#auth-password { width: 100%; min-height: 48px; }
+#auth-password[aria-invalid="true"] { box-shadow: inset 0 0 0 1px var(--accent); }
+#auth-submit { min-height: 48px; }
+#auth-error { color: #ff969e; min-height: 2.7em; margin: 2px 0 0; }
+
 .topbar, .sheet-head, .np-controls {
   display: flex;
   align-items: center;
