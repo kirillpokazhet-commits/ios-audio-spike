@@ -1,3 +1,4 @@
+import { muzonovId } from '../../../relay/muzonov-id.js';
 import type { ExternalTrackCandidate } from '../types';
 import { appendRelayToken, buildRelayHeaders, type ISourceProvider, type SourceConfig } from './ISourceProvider';
 
@@ -31,8 +32,8 @@ export class MuzonovProvider implements ISourceProvider {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
 
-    return (data.tracks || []).map((t) => ({
-      id: t.id,
+    return Promise.all((data.tracks || []).map(async (t) => ({
+      id: await muzonovId(t.downloadUrl),
       sourceId: this.id,
       sourceName: 'Muzonov',
       title: t.title,
@@ -41,7 +42,7 @@ export class MuzonovProvider implements ISourceProvider {
       durationSec: t.durationSec || 0,
       coverUrl: t.coverUrl || '',
       downloadUrl: t.downloadUrl,
-    }));
+    })));
   }
 
   buildDownloadRequestUrl(candidate: ExternalTrackCandidate, config: SourceConfig): string {

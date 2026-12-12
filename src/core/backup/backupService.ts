@@ -1,3 +1,4 @@
+import { muzonovId } from '../../../relay/muzonov-id.js';
 import type { IStoragePort } from '../ports/IStoragePort';
 import { isDownloaded, type LocalTrack, type Playlist } from '../types';
 import { remoteCandidate } from '../sources/remoteTrack';
@@ -456,6 +457,11 @@ export async function restoreFromBackupFiles(
       manifests.push(parseManifestJson(await file.text()));
     } else if (isAudioFileName(file.name) || file.type.startsWith('audio/')) {
       looseAudioFiles.push(file);
+    }
+  }
+  for (const manifest of [...manifests, ...archives.flatMap((a) => a.manifest ? [a.manifest] : [])]) {
+    for (const t of manifest.tracks) {
+      if (t.remoteSourceId === 'muzonov' && t.remoteDownloadUrl) t.sourceTrackId = await muzonovId(t.remoteDownloadUrl);
     }
   }
   for (const { entries, manifest: zipManifest, prefix } of archives) {

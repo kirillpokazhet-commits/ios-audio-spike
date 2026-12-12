@@ -1,3 +1,4 @@
+import { muzonovId } from '../../../relay/muzonov-id.js';
 import Dexie, { type EntityTable } from 'dexie';
 import type { IStoragePort } from '../../core/ports/IStoragePort';
 import { isDownloaded, type ExternalTrackCandidate, type LocalTrack, type Playlist, type StorageQuotaInfo } from '../../core/types';
@@ -113,6 +114,13 @@ export class OpfsStorageAdapter implements IStoragePort {
       });
     }
 
+    // Older Relay builds used a shared URL prefix as ID. Preserve each local ID and its playlist links.
+    const old = await this.db.tracks.where('sourceTrackId').startsWith('muzonov:').toArray();
+    for (const track of old) {
+      if (!track.remoteDownloadUrl || /^muzonov:[0-9a-f]{64}$/.test(track.sourceTrackId ?? '')) continue;
+      const sourceTrackId = await muzonovId(track.remoteDownloadUrl).catch(() => null);
+      if (sourceTrackId) await this.db.tracks.update(track.id, { sourceTrackId });
+    }
     void this.retryDeletes().catch((err) => diagLog.log('ERROR', String(err)));
     const info = await this.getQuotaInfo();
     diagLog.log(
