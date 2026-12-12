@@ -1,7 +1,7 @@
 import type { LocalTrack, PlayerStateSnapshot, RepeatMode, TransitionMode } from '../types';
 
 export type PlayerStateListener = (state: PlayerStateSnapshot) => void;
-export type ResolveRemoteStreamUrl = (track: LocalTrack) => string;
+export type ResolveRemoteStreamUrl = (track: LocalTrack) => string | Promise<string>;
 
 export interface IAudioEnginePort {
   setQueue(tracks: LocalTrack[], startIndex?: number): void;

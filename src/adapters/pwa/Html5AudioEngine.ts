@@ -1,3 +1,4 @@
+import { needsNewTicket, RelayAuthError } from '../../core/sources/ISourceProvider';
 import type { IAudioEnginePort, PlayerStateListener, ResolveRemoteStreamUrl } from '../../core/ports/IAudioEnginePort';
 import { isDownloaded } from '../../core/types';
 import type { IStoragePort } from '../../core/ports/IStoragePort';
@@ -174,6 +175,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
       if (
         this.canPlay && this.repeat !== 'one' && this.transitionMode === 'pre-end' &&
+        document.visibilityState === 'hidden' &&
         // Последний трек без повтора должен доиграть до события ended.
         !this.endsQueue &&
         !this.isTransitioning &&
@@ -233,11 +235,11 @@ export class Html5AudioEngine implements IAudioEnginePort {
   }
 
   restoreSession(): void {
-    if (!this.current || this.status !== 'paused' || !this.attached) return;
+    if (!this.current || this.status !== 'paused' || this.session.owns('preview')) return;
     this.claimSession();
     this.session.state('library', 'paused');
     void this.updateMediaMetadata(this.current, this.currentIndex);
-    this.session.position('library', this.audio, true);
+    if (this.attached === this.current) this.session.position('library', this.audio, true);
   }
 
   private async updateMediaMetadata(track: LocalTrack, index: number): Promise<void> {
@@ -317,7 +319,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
       ids: this.originalQueue.map((t) => t.id),
       order: this.activeQueue.map((t) => index.get(t)!),
       currentIndex: this.currentIndex, shuffle: this.shuffle, repeat: this.repeat,
-      transitionMode: this.transitionMode, downloadsOnly,
+      transitionMode: this.transitionMode, downloadsOnly: downloadsOnly && this.originalQueue.every(isDownloaded),
     };
   }
 
@@ -465,7 +467,10 @@ export class Html5AudioEngine implements IAudioEnginePort {
       const local = isDownloaded(track);
       if (!local) {
         this.clearPreload();
-        url = this.resolveRemoteStreamUrl(track);
+        this.audio.pause();
+        const stream = this.resolveRemoteStreamUrl(track);
+        url = typeof stream === 'string' ? stream : await stream;
+        if (version !== this.playVersion || !this.canPlay || track !== this.current) return;
       } else if (this.preloadedNext?.trackId === track.id && this.preloadedNext.index === index) {
         url = this.preloadedNext.objectUrl;
         this.preloadedNext = null;
@@ -485,8 +490,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
       if (version !== this.playVersion || !this.canPlay) return;
       diagLog.log('AUDIO', 'Старт «' + track.title + '» (' + reason + ')');
       void this.preloadNextTrack();
-    } catch {
-      if (version === this.playVersion) this.fail(isDownloaded(track)
+    } catch (error) {
+      if (version === this.playVersion) this.fail(error instanceof RelayAuthError ? error.message : isDownloaded(track)
         ? 'Не удалось запустить файл. Проверьте медиатеку в настройках.'
         : 'Не удалось запустить поток. Проверьте сеть и настройки источника.');
     } finally {
@@ -513,7 +518,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
     if (this.intent === 'play') return this.pause();
     if (!this.activeQueue.length || this.session.interrupted) return;
     if (!this.current) return this.playIndex(0, 'initial-play');
-    if (this.attached !== this.current || (isDownloaded(this.current) && !this.currentObjectUrl)) {
+    if (this.attached !== this.current || (isDownloaded(this.current) && !this.currentObjectUrl) ||
+        needsNewTicket(this.audio.src)) {
       return this.playIndex(this.currentIndex, 'resume', this.position);
     }
     const version = ++this.playVersion;

@@ -1,4 +1,5 @@
 import { collectionResponse, parseImusicTracks } from './imusic.js';
+import { issueTicket, validTicket } from './stream-ticket.js';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fetchAllowed, isYouTubeMedia, isAllowedHost, isAllowedMuzonovHost, validMirror } from './upstream.js';
@@ -121,12 +122,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (expectedToken) {
-    const provided = String(req.headers['x-personal-token'] || reqUrl.searchParams.get('token') || '');
-    if (provided !== expectedToken) {
+    const provided = req.headers['x-personal-token'];
+    if (provided !== expectedToken && !await validTicket(reqUrl, expectedToken, req.method).catch(() => false)) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'Требуется корректный личный токен доступа (⚙️ Настройки)' }));
       return;
     }
+  }
+
+  if (reqUrl.pathname === '/api/stream-ticket') {
+    const ticket = await issueTicket(reqUrl, expectedToken).catch(() => null);
+    res.writeHead(ticket ? 200 : 400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(ticket ?? { error: 'Недопустимый трек' }));
+    return;
   }
 
   if (reqUrl.pathname === '/api/auth/verify') {

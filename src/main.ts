@@ -10,6 +10,7 @@ import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
 import { clearOfflineArtwork } from './adapters/pwa/artworkGenerator';
 import { PlaybackPersistence } from './adapters/pwa/PlaybackPersistence';
+import { PreviewAudioEngine } from './adapters/pwa/PreviewAudioEngine';
 import { PlaybackCoordinator } from './adapters/pwa/PlaybackCoordinator';
 import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
@@ -20,7 +21,7 @@ import { AudiusProvider } from './core/sources/AudiusProvider';
 import { InternetArchiveProvider } from './core/sources/InternetArchiveProvider';
 import { searchSources } from './core/sources/search';
 import { deduplicateCandidates } from './core/sources/dedupe';
-import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvider';
+import { streamUrl, type ISourceProvider, type SourceConfig } from './core/sources/ISourceProvider';
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
 import { remoteCandidate } from './core/sources/remoteTrack';
 import { isDownloaded } from './core/types';
@@ -28,7 +29,7 @@ import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsServi
 import { storageError } from './core/storageError';
 import { libraryRefresh } from './core/libraryRefresh';
 import { computeBlobSha256 } from './core/hash';
-import { localAccess, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
+import { localAccess, clearRememberedAuth, isAuthRemembered, rememberAuth, clearLegacyUrlToken, verifyPasscode } from './core/authLock';
 import { cleanTag, readAudioTags } from './core/import/tagReader';
 import { archiveFileName, openAlbumArchive } from './core/import/albumArchive';
 import {
@@ -68,12 +69,12 @@ const providers: ISourceProvider[] = [
   new InternetArchiveProvider(),
 ];
 
-function resolveRemoteStreamUrl(track: LocalTrack): string {
+function resolveRemoteStreamUrl(track: LocalTrack): string | Promise<string> {
   const candidate = remoteCandidate(track);
   const provider = providers.find((p) => p.id === candidate?.sourceId);
   if (!candidate || !provider) throw new Error('Источник трека недоступен');
   if (provider.requiresRelay && !sourceConfig.relayUrl.trim()) throw new Error('Укажите Relay URL в настройках');
-  return provider.buildDownloadRequestUrl(candidate, sourceConfig);
+  return streamUrl(provider, candidate, sourceConfig);
 }
 
 type TabId = 'library' | 'playlists' | 'search' | 'downloaded';
@@ -146,164 +147,78 @@ function showToast(text: string, kind: 'ok' | 'info' | 'err' = 'info', durationM
 }
 
 // Очередь превью сохраняется при смене поискового запроса или закрытии подборки.
-const previewAudio = document.createElement('audio');
-previewAudio.preload = 'none';
-previewAudio.setAttribute('playsinline', '');
-let previewQueue: ExternalTrackCandidate[] = [];
-let previewIndex = -1;
-let previewCandidate: ExternalTrackCandidate | null = null;
-let previewState: 'idle' | 'loading' | 'playing' | 'paused' = 'idle';
-let previewVersion = 0;
+const previews = new PreviewAudioEngine(playback, {
+  stream(candidate) {
+    const provider = providers.find(p => p.id === candidate.sourceId);
+    if (!provider) throw new Error('Источник трека недоступен');
+    return streamUrl(provider, candidate, sourceConfig);
+  },
+  file(id) {
+    const track = findLocalBySourceId(id);
+    return track && isDownloaded(track) ? storage.getTrackPlayableFile(track) : undefined;
+  },
+  changed(trackChanged) {
+    if (trackChanged) dragging = null;
+    if (trackChanged && showNowPlaying) syncNowPlayingTrack();
+    syncPlaybackDom();
+  },
+  progress: updatePreviewProgress,
+  stopped(restore) {
+    dragging = null;
+    if (showNowPlaying) closeNowPlaying();
+    if (restore) engine.restoreSession();
+    syncPlaybackDom();
+  },
+  error: message => showToast(message, 'err'),
+});
+const { audio: previewAudio, stop: stopPreview, next: previewNext, previous: previewPrev, toggle: togglePreview } = previews;
 
-function stopPreview(): void {
-  if (!previewCandidate) return;
-  previewVersion++;
-  if (showNowPlaying) closeNowPlaying();
-  previewQueue = [];
-  previewIndex = -1;
-  previewCandidate = null;
-  previewState = 'idle';
-  previewAudio.pause();
-  previewAudio.removeAttribute('src');
-  previewAudio.load();
-  if (playback.release('preview')) engine.restoreSession();
-  syncPlaybackDom();
-}
+let dragging: HTMLInputElement | null = null;
 
-function previewFailed(): void {
-  if (!previewCandidate) return;
-  stopPreview();
-  showToast('Не удалось воспроизвести превью. Попробуйте другой вариант.', 'err');
-}
-
-function seekPreview(seconds: number): void {
-  if (!previewAudio.readyState || !Number.isFinite(seconds)) return;
-  previewAudio.currentTime = Math.max(0, seconds);
-  updatePreviewProgress();
+function bindScrubber(input: HTMLInputElement | null): void {
+  if (!input) return;
+  const repaint = () => {
+    if (previews.candidate) updatePreviewProgress();
+    else updateProgressDomOnly(playerState);
+  };
+  const cancel = () => {
+    if (dragging !== input) return;
+    dragging = null;
+    repaint();
+  };
+  input.addEventListener('input', () => {
+    dragging = input;
+    repaint();
+  });
+  input.addEventListener('change', () => {
+    if (dragging !== input) return;
+    dragging = null;
+    if (previews.candidate) previews.seek(input.valueAsNumber);
+    else engine.seekTo(input.valueAsNumber);
+  });
+  input.addEventListener('pointercancel', cancel);
+  input.addEventListener('blur', cancel);
+  input.addEventListener('pointerup', () => requestAnimationFrame(cancel));
 }
 
 function updatePreviewProgress(): void {
-  if (!previewCandidate) return;
+  if (!previews.candidate) return;
   const duration = Number.isFinite(previewAudio.duration) && previewAudio.duration > 0
-    ? previewAudio.duration : previewCandidate.durationSec;
-  playback.position('preview', previewAudio);
-  const position = previewAudio.currentTime;
+    ? previewAudio.duration : previews.candidate.durationSec;
+  const position = dragging?.isConnected ? dragging.valueAsNumber : previews.position;
   const elapsed = formatTime(position);
   const total = duration ? formatTime(duration) : '–:––';
   const label = elapsed + ' / ' + total;
   for (const slider of document.querySelectorAll<HTMLInputElement>('#preview-seek, .preview-sheet #np-scrubber')) {
     slider.disabled = !duration || !previewAudio.readyState;
     slider.max = String(duration || 1);
-    slider.value = String(position);
+    if (slider !== dragging) slider.value = String(position);
     slider.style.setProperty('--progress', duration ? Math.min(100, position / duration * 100) + '%' : '0%');
     if (slider.getAttribute('aria-valuetext') !== label) slider.setAttribute('aria-valuetext', label);
   }
   for (const [id, value] of [['preview-time', label], ['np-time-cur', elapsed], ['np-time-dur', total]]) {
     const time = document.getElementById(id);
     if (time && time.textContent !== value) time.textContent = value;
-  }
-}
-
-function pausePreview(): void {
-  previewVersion++;
-  previewState = 'paused';
-  previewAudio.pause();
-  playback.state('preview', 'paused');
-  playback.position('preview', previewAudio, true);
-  syncPlaybackDom();
-}
-
-function bindPreviewSession(): void {
-  if (!previewCandidate || previewAudio.paused || previewState === 'paused') return;
-  playback.bind('preview');
-  playback.state('preview', 'playing');
-  playback.position('preview', previewAudio, true);
-}
-
-previewAudio.addEventListener('play', () => {
-  if (previewState === 'paused' || !playback.owns('preview') || playback.interrupted) previewAudio.pause();
-});
-for (const event of ['waiting', 'stalled']) {
-  previewAudio.addEventListener(event, () => {
-    if (!previewCandidate || previewAudio.paused || (event === 'stalled' && previewAudio.readyState >= 3)) return;
-    previewState = 'loading';
-    syncPlaybackDom();
-  });
-}
-
-for (const event of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked']) {
-  previewAudio.addEventListener(event, updatePreviewProgress);
-}
-
-previewAudio.addEventListener('playing', () => {
-  if (!previewCandidate || previewAudio.paused || previewState === 'paused' || !playback.owns('preview')) return;
-  previewState = 'playing';
-  bindPreviewSession();
-  syncPlaybackDom();
-});
-previewAudio.addEventListener('pause', () => {
-  if (!previewCandidate || !previewAudio.paused || previewAudio.ended) return;
-  previewState = 'paused';
-  playback.state('preview', 'paused');
-  syncPlaybackDom();
-});
-previewAudio.addEventListener('ended', () => {
-  if (!previewAudio.ended || !previewCandidate || previewState === 'paused') return;
-  if (previewIndex + 1 < previewQueue.length) previewNext();
-  else stopPreview();
-});
-previewAudio.addEventListener('error', () => {
-  if (previewAudio.error) previewFailed();
-});
-
-function previewNext(): void {
-  if (previewQueue.length) void playPreview((previewIndex + 1) % previewQueue.length, true);
-}
-
-function previewPrev(): void {
-  if (previewQueue.length) void playPreview((previewIndex + previewQueue.length - 1) % previewQueue.length, true);
-}
-
-function togglePreview(): void {
-  if (previewAudio.paused) void playPreview();
-  else pausePreview();
-}
-
-async function playPreview(index = previewIndex, restart = false): Promise<void> {
-  const candidate = previewQueue[index];
-  if (!candidate || playback.interrupted) return;
-  const version = ++previewVersion;
-  try {
-    playback.claim('preview', {
-      play: () => { if (previewState === 'paused') void playPreview(); },
-      pause: pausePreview,
-      previoustrack: previewPrev,
-      nexttrack: previewNext,
-      seekto: ({ seekTime }) => { if (seekTime !== undefined) seekPreview(seekTime); },
-    }, stopPreview);
-    if (candidate.id !== previewCandidate?.id) {
-      previewCandidate = candidate;
-      previewIndex = index;
-      const provider = providers.find((p) => p.id === candidate.sourceId);
-      if (!provider) return previewFailed();
-      previewAudio.src = provider.buildDownloadRequestUrl(candidate, sourceConfig);
-      previewAudio.load();
-
-      if (showNowPlaying) syncNowPlayingTrack();
-    } else if (restart || previewAudio.ended) {
-      previewAudio.currentTime = 0;
-    }
-    playback.metadata('preview', {
-      title: candidate.title, artist: candidate.artist, album: candidate.album || 'Превью',
-      artwork: candidate.coverUrl ? [{ src: candidate.coverUrl }] : [],
-    });
-    previewState = 'loading';
-    syncPlaybackDom();
-    await previewAudio.play();
-    if (version === previewVersion) bindPreviewSession();
-  } catch {
-    // Смена трека, пауза и закрытие могут прервать ещё ожидающий play().
-    if (version === previewVersion) previewFailed();
   }
 }
 
@@ -364,7 +279,7 @@ function parseFileName(fileName: string): { artist: string; title: string } {
 const refreshLibrary = libraryRefresh(async () => {
   const [library, space] = await Promise.all([storage.librarySnapshot(), storage.getQuotaInfo()]);
   return { ...library, space };
-}, (snapshot, syncQueueIfIdle) => {
+}, (snapshot, syncQueueIfIdle, downloadsOnly) => {
   integrityReport = null;
   const previous = tracksById;
   tracks = snapshot.tracks;
@@ -385,10 +300,12 @@ const refreshLibrary = libraryRefresh(async () => {
     }
   }
 
+  if (previews.candidate) void previews.downloaded(previews.candidate.id);
   if (syncQueueIfIdle && playerState.queueLength === 0 && tracks.length > 0) {
     engine.setQueue(tracks);
   }
-  render();
+  if (downloadsOnly) updateLibraryResults();
+  else render();
 });
 
 async function importAudioFile(file: File, album = 'Импорт', getCover?: () => Promise<Blob | undefined>) {
@@ -672,6 +589,46 @@ async function saveCandidate(candidate: ExternalTrackCandidate): Promise<void> {
   }
 }
 
+function syncDownload(candidate: ExternalTrackCandidate): void {
+  const id = CSS.escape(candidate.id);
+  const local = findLocalBySourceId(candidate.id);
+  const busy = downloadProgressMap.has(candidate.id);
+  document.querySelectorAll<HTMLElement>(`[data-dl-id="${id}"]`).forEach(button => {
+    const row = button.closest('.search-result');
+    if (row && local) {
+      // Retain the cover and title while switching from search to library actions.
+      const template = document.createElement('template');
+      template.innerHTML = renderCandidates([candidate]);
+      row.querySelector('.track-actions')!.replaceWith(template.content.querySelector('.track-actions')!);
+      if (!row.querySelector('.saved-actions')) row.append(template.content.querySelector('.saved-actions')!);
+    } else if (button.closest('.np-actions')) {
+      if (previews.candidate) button.parentElement!.innerHTML = previewActions(previews.candidate);
+      else if (playerState.currentTrack) {
+        const track = tracksById.get(playerState.currentTrack.id) ?? playerState.currentTrack;
+        button.outerHTML = nowPlayingFileAction(track);
+        document.querySelector('#np-heading small')!.textContent = isDownloaded(track) ? 'Офлайн' : 'Онлайн';
+      }
+    } else button.outerHTML = local ? downloadStatus(local) : downloadButton(candidate.id);
+  });
+  document.querySelectorAll<HTMLButtonElement>(`[data-save-id="${id}"]`).forEach(b => b.disabled = busy);
+  if (showSettings) {
+    const template = document.createElement('template');
+    template.innerHTML = renderSettingsModal();
+    for (const control of template.content.querySelectorAll<HTMLInputElement | HTMLButtonElement>('button[id], input[type=file]')) {
+      const current = document.getElementById(control.id) as HTMLButtonElement | HTMLInputElement | null;
+      if (current) current.disabled = control.disabled;
+    }
+    document.querySelector('label[for=restore-backup-input]')?.classList.toggle('disabled',
+      !!template.content.querySelector('#restore-backup-input:disabled'));
+    document.querySelectorAll<HTMLButtonElement>('[data-backup-part]').forEach(b => {
+      b.disabled = !!template.content.querySelector('[data-backup-part]:disabled');
+    });
+    const quotaInfo = document.getElementById('quota-info');
+    if (quotaInfo) quotaInfo.innerHTML = template.content.querySelector('#quota-info')!.innerHTML;
+  }
+  syncPlaybackDom();
+}
+
 async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promise<void> {
   if (downloadProgressMap.has(candidate.id)) {
     downloads.get(candidate.id)?.abort();
@@ -689,16 +646,22 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
   const controller = new AbortController();
   downloads.set(candidate.id, controller);
   downloadProgressMap.set(candidate.id, '0%');
-  render();
+  syncDownload(candidate);
+  let frame = 0;
 
   try {
     const result = await downloadCandidateToLibrary(candidate, provider, sourceConfig, storage, (p) => {
       const label = p.percent !== null ? `${p.percent}%` : formatBytes(p.loadedBytes);
+      if (downloadProgressMap.get(candidate.id) === label) return;
       downloadProgressMap.set(candidate.id, label);
-      document.querySelectorAll(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
-        btn.textContent = label + ' ×';
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        document.querySelectorAll(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach(btn => {
+          btn.textContent = downloadProgressMap.get(candidate.id) + ' ×';
+        });
       });
     }, local?.id, controller.signal, () => {
+      cancelAnimationFrame(frame);
       downloads.delete(candidate.id);
       downloadProgressMap.set(candidate.id, 'Запись…');
       document.querySelectorAll<HTMLButtonElement>(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
@@ -707,22 +670,20 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
         btn.setAttribute('aria-label', 'Сохранение трека');
       });
     });
-    downloadProgressMap.delete(candidate.id);
-    await refreshLibrary(true);
+    await refreshLibrary(true, 'download');
     if (result.duplicate) {
       showToast(`Уже в медиатеке (дубль SHA-256): «${result.track.title}»`, 'info');
     }
   } catch (err) {
-    downloadProgressMap.delete(candidate.id);
-    downloads.delete(candidate.id);
-    if (controller.signal.aborted) {
-      render();
-      return showToast('Загрузка отменена');
-    }
+    if (controller.signal.aborted) return showToast('Загрузка отменена');
     const message = `Не удалось скачать "${candidate.title}": ${storageError(err)}`;
     diagLog.log('ERROR', message);
-    render();
     showToast(message, 'err');
+  } finally {
+    cancelAnimationFrame(frame);
+    downloadProgressMap.delete(candidate.id);
+    downloads.delete(candidate.id);
+    syncDownload(candidate);
   }
 }
 
@@ -808,16 +769,16 @@ function getLibraryTracks(scope = libraryScope()): LocalTrack[] {
 }
 
 const list = new ProgressiveList();
+const queueList = new ProgressiveList('queue');
 
-function renderTracks(items: LocalTrack[], key: string, playlist = false): string {
-  return list.render(key, items.length, (i) => {
-    const track = items[i];
+function renderTracks(items: LocalTrack[], playlist = false): string {
+  return list.render(items.length, (i) => {
+    const track = tracksById.get(items[i].id) ?? items[i];
     return trackRow(track, i, playlist, renderCover(track), downloadStatus(track));
   });
 }
 
 function renderLibraryResults(visible: LocalTrack[], scope: LocalTrack[], artistCards: boolean): string {
-  const key = JSON.stringify([activeTab, libraryView, librarySort, selectedArtist, libraryFilter]);
   if (!visible.length) {
     if (scope.length) return `<div class="empty-state">По фильтру ничего не найдено.
       <button type="button" data-reset-filter>Сбросить фильтр</button></div>`;
@@ -829,9 +790,9 @@ function renderLibraryResults(visible: LocalTrack[], scope: LocalTrack[], artist
       <button type="button" data-empty-action>${activeTab === 'downloaded' ? 'К медиатеке' : 'Импортировать файлы'}</button>
     </div>`;
   }
-  if (!artistCards) return renderTracks(visible, key);
+  if (!artistCards) return renderTracks(visible);
   const groups = groupArtists(visible, scope);
-  return list.render(key, groups.length, (i) => {
+  return list.render(groups.length, (i) => {
     const [artist, { first, count }] = groups[i];
     return `<button type="button" class="pl-card artist-card" data-artist="${esc(artist)}">
       <span class="cover">${renderCover(first)}</span>
@@ -845,16 +806,28 @@ function renderLibraryResults(visible: LocalTrack[], scope: LocalTrack[], artist
 }
 
 function markPlaying(root: ParentNode): void {
-  const active = previewCandidate ? null : playerState.currentTrack?.id;
+  const active = previews.candidate ? null : playerState.currentTrack?.id;
   if (!active) return;
   root.querySelectorAll(`[data-track-id="${CSS.escape(active)}"]`).forEach((row) => row.classList.add('playing'));
+}
+
+function unobserveCovers(root: ParentNode): void {
+  root.querySelectorAll('img[data-local-cover]').forEach((image) => coverObserver?.unobserve(image));
+}
+
+function removeOverlay(id: string): void {
+  const overlay = document.getElementById(id);
+  if (overlay) {
+    unobserveCovers(overlay);
+    overlay.remove();
+  }
 }
 
 function mountList(): void {
   list.mount((fragment) => {
     markPlaying(fragment);
     observeCovers(fragment);
-  });
+  }, unobserveCovers);
 }
 
 function updateLibraryResults(): void {
@@ -868,7 +841,7 @@ function updateLibraryResults(): void {
     button.disabled = !visible.length;
   });
   list.disconnect();
-  results.querySelectorAll('img[data-local-cover]').forEach((image) => coverObserver?.unobserve(image));
+  unobserveCovers(results);
   results.innerHTML = renderLibraryResults(visible, scope, libraryView === 'artists' && !selectedArtist);
   markPlaying(results);
   observeCovers(results);
@@ -955,7 +928,7 @@ function renderPlaylistsTab(): string {
         ${
           plTracks.length === 0
             ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>${icon('addPlaylist')} «Добавить в плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
-            : renderTracks(plTracks, 'playlist:' + pl.id, true)
+            : renderTracks(plTracks, true)
         }
       </div>
     `;
@@ -1100,7 +1073,7 @@ function renderCandidates(items: ExternalTrackCandidate[]): string {
                   <div class="track-sub">${esc(c.artist)}${c.durationSec ? ' · ' + formatTime(c.durationSec) : ''} · ${esc(c.sourceName)}</div>
                 </div>
                 <div class="track-actions">
-                  ${local && isDownloaded(local)
+                  ${local && isDownloaded(local) && previews.candidate?.id !== c.id
                     ? `<button class="sm" data-play-local-id="${esc(local.id)}" aria-label="Воспроизвести">${icon('play')}</button>`
                     : `<button class="sm" data-preview-id="${esc(c.id)}" title="Превью" aria-label="Превью">${icon('play')}</button>`}
                   ${local ? '' : `<button class="sm" data-save-id="${esc(c.id)}" title="В медиатеку" aria-label="В медиатеку" ${downloadProgressMap.has(c.id) ? 'disabled' : ''}>${icon('plus')}</button>`}
@@ -1217,13 +1190,11 @@ function createMiniPlayer(preview: boolean): HTMLElement {
     else void engine.next('mini-next');
   });
   mini.querySelector('#preview-close')?.addEventListener('click', stopPreview);
-  mini.querySelector('#preview-seek')?.addEventListener('input', (event) => {
-    seekPreview((event.target as HTMLInputElement).valueAsNumber);
-  });
+  bindScrubber(mini.querySelector('#preview-seek'));
   bindSwipe(mini, 'mini', (direction) => {
     if (direction === 'up') return mini.querySelector<HTMLElement>('#mini-open')?.click();
-    if (direction === 'down') return previewCandidate ? stopPreview() : engine.stop();
-    if (previewCandidate) return direction === 'left' ? previewNext() : previewPrev();
+    if (direction === 'down') return previews.candidate ? stopPreview() : engine.stop();
+    if (previews.candidate) return direction === 'left' ? previewNext() : previewPrev();
     if (direction === 'left') void engine.next('mini-next');
     else void engine.previous('mini-prev');
   });
@@ -1245,38 +1216,38 @@ function createMiniPlayer(preview: boolean): HTMLElement {
 }
 
 function loadingAudio(): boolean {
-  return previewCandidate ? previewState === 'loading' : playerState.status === 'loading';
+  return previews.candidate ? previews.state === 'loading' : playerState.status === 'loading';
 }
 
 function playbackLabel(playing: boolean): string {
   if (loadingAudio()) return 'Загрузка. Поставить на паузу';
-  if (!previewCandidate && playerState.status === 'error') return 'Повторить воспроизведение';
+  if (!previews.candidate && playerState.status === 'error') return 'Повторить воспроизведение';
   return playing ? 'Пауза' : 'Воспроизвести';
 }
 
 function syncMiniPlayer(): void {
   let mini = document.getElementById('mini-player');
-  const current = previewCandidate ?? playerState.currentTrack;
+  const current = previews.candidate ?? playerState.currentTrack;
   if (!current) {
     mini?.remove();
     return;
   }
-  if (!mini || mini.classList.contains('preview-player') !== Boolean(previewCandidate)) {
+  if (!mini || mini.classList.contains('preview-player') !== Boolean(previews.candidate)) {
     mini?.remove();
-    mini = createMiniPlayer(Boolean(previewCandidate));
+    mini = createMiniPlayer(Boolean(previews.candidate));
     document.querySelector('.tabbar')?.before(mini);
   }
   const title = mini.querySelector<HTMLElement>('.track-title')!;
   const artist = mini.querySelector<HTMLElement>('.track-sub')!;
   if (title.textContent !== current.title) title.textContent = current.title;
-  const subtitle = !previewCandidate && playerState.status === 'error'
+  const subtitle = !previews.candidate && playerState.status === 'error'
     ? 'Ошибка · нажмите ▶ для повтора' : current.artist;
   if (artist.textContent !== subtitle) artist.textContent = subtitle;
   const url = currentCoverUrl(current);
   updateCover(mini.querySelector('.cover')!, url);
   if (!url && 'opfsPath' in current && current.coverOpfsPath && isDownloaded(current)) {
     void storage.getTrackCoverUrl(current).then((src) => {
-      if (!src || previewCandidate || playerState.currentTrack !== current ||
+      if (!src || previews.candidate || playerState.currentTrack !== current ||
           src !== storage.covers.peek(current.id) || !mini?.isConnected) return;
       updateCover(mini.querySelector('.cover')!, src);
       const sheet = document.querySelector<HTMLElement>('#np-overlay .sheet');
@@ -1286,20 +1257,28 @@ function syncMiniPlayer(): void {
       }
     }).catch(() => {});
   }
-  const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
+  const playing = previews.candidate ? previews.state !== 'paused' : playerState.status === 'playing';
   updatePlayButton(mini.querySelector('#mini-play'), playing, playbackLabel(playing), loadingAudio());
-  if (previewCandidate) updatePreviewProgress();
+  if (previews.candidate) updatePreviewProgress();
   else updateProgressDomOnly(playerState);
 }
 
 function syncPlaybackDom(): void {
   if (authPhase !== 'open') return;
-  const activeId = previewCandidate ? null : playerState.currentTrack?.id;
+  const activeId = previews.candidate ? null : playerState.currentTrack?.id;
   const page = document.querySelector('.page');
   if (page) {
     page.querySelectorAll('[data-track-id].playing').forEach((row) => row.classList.remove('playing'));
     markPlaying(page);
   }
+  document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach(button => {
+    const id = button.dataset.previewId!;
+    const track = findLocalBySourceId(id);
+    if (id !== previews.candidate?.id && track && isDownloaded(track)) {
+      delete button.dataset.previewId;
+      button.dataset.playLocalId = track.id;
+    }
+  });
   document.querySelectorAll<HTMLElement>('[data-play-local-id]').forEach((button) => {
     const current = button.dataset.playLocalId === activeId;
     button.closest('.track-row')?.classList.toggle('playing', current);
@@ -1307,21 +1286,21 @@ function syncPlaybackDom(): void {
     updatePlayButton(button, playing, current ? playbackLabel(playing) : 'Воспроизвести', current && loadingAudio());
   });
   document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach((button) => {
-    const selected = button.dataset.previewId === previewCandidate?.id;
-    const playing = selected && previewState !== 'paused';
+    const selected = button.dataset.previewId === previews.candidate?.id;
+    const playing = selected && previews.state !== 'paused';
     button.closest('.track-row')?.classList.toggle('playing', selected);
     updatePlayButton(button, playing, selected ? (playing ? 'Пауза превью' : 'Продолжить превью') : 'Превью',
-      selected && previewState === 'loading');
+      selected && previews.state === 'loading');
   });
   syncMiniPlayer();
-  const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
+  const playing = previews.candidate ? previews.state !== 'paused' : playerState.status === 'playing';
   updatePlayButton(document.getElementById('np-play'), playing, playbackLabel(playing), loadingAudio());
 }
 
 function applyNowPlayingBackground(sheet: HTMLElement): void {
-  if (previewCandidate) {
+  if (previews.candidate) {
     // Для внешних обложек canvas может быть недоступен из-за CORS.
-    const url = previewCandidate.coverUrl;
+    const url = previews.candidate.coverUrl;
     sheet.style.setProperty('--preview-art', url ? `url(${JSON.stringify(url)})` : 'none');
   } else if (playerState.currentTrack) {
     applyCoverColor(sheet, playerState.currentTrack);
@@ -1472,10 +1451,10 @@ function previewActions(candidate: ExternalTrackCandidate): string {
 }
 
 function renderNowPlayingSheet(): string {
-  const cur = previewCandidate ?? playerState.currentTrack;
+  const cur = previews.candidate ?? playerState.currentTrack;
   if (!showNowPlaying || !cur) return '';
   const preview = 'coverUrl' in cur;
-  const playing = preview ? previewState !== 'paused' : playerState.status === 'playing';
+  const playing = preview ? previews.state !== 'paused' : playerState.status === 'playing';
   const maxDur = playerState.duration > 0 ? playerState.duration : 100;
   const curVal = Math.min(playerState.currentTime, maxDur);
   const repeatLabel = playerState.repeat === 'one' ? '1' : playerState.repeat === 'all' ? 'Все' : 'Выкл';
@@ -1524,6 +1503,7 @@ function nowPlayingFileAction(track: LocalTrack): string {
 }
 
 function closeNowPlaying(): void {
+  dragging = null;
   showNowPlaying = false;
   lyricsTrackId = null;
   syncLyrics = null;
@@ -1531,7 +1511,8 @@ function closeNowPlaying(): void {
 }
 
 function syncNowPlayingTrack(): void {
-  const track = previewCandidate ?? playerState.currentTrack;
+  dragging = null;
+  const track = previews.candidate ?? playerState.currentTrack;
   const sheet = document.querySelector<HTMLElement>('#np-overlay .sheet');
   if (!track || !sheet) return closeNowPlaying();
   lyricsTrackId = null;
@@ -1564,19 +1545,15 @@ function bindNowPlaying(): void {
   document.getElementById('np-overlay')?.addEventListener('click', (e) => {
     if (e.target === e.currentTarget) closeNowPlaying();
   });
-  document.getElementById('np-scrubber')?.addEventListener('input', (e) => {
-    const seconds = (e.target as HTMLInputElement).valueAsNumber;
-    if (previewCandidate) seekPreview(seconds);
-    else engine.seekTo(seconds);
-  });
-  if (previewCandidate) {
+  bindScrubber(document.querySelector('#np-scrubber'));
+  if (previews.candidate) {
     document.getElementById('np-prev')?.addEventListener('click', previewPrev);
     document.getElementById('np-play')?.addEventListener('click', togglePreview);
     document.getElementById('np-next')?.addEventListener('click', previewNext);
     document.querySelector('.np-actions')?.addEventListener('click', (event) => {
-      if (!previewCandidate || !(event.target instanceof Element)) return;
-      if (event.target.closest('#np-save')) void saveCandidate(previewCandidate);
-      if (event.target.closest('[data-dl-id]')) void handleDownloadCandidate(previewCandidate);
+      if (!previews.candidate || !(event.target instanceof Element)) return;
+      if (event.target.closest('#np-save')) void saveCandidate(previews.candidate);
+      if (event.target.closest('[data-dl-id]')) void handleDownloadCandidate(previews.candidate);
     });
     return;
   }
@@ -1671,8 +1648,9 @@ function renderQueueSheet(): string {
         ${current ? `<div class="track-row playing">${queueTrackInfo(current)}${icon('note')}</div>` : ''}
         ${upcoming.length ? `
           <div class="queue-caption">Далее · ${upcoming.length}</div>
-          <div class="track-list">
-            ${upcoming.map((track, i) => `
+          ${queueList.render(upcoming.length, (i) => {
+            const track = upcoming[i];
+            return `
               <div class="track-row">
                 <button class="queue-track" data-queue-play="${start + i}">
                   ${queueTrackInfo(track)}
@@ -1681,8 +1659,8 @@ function renderQueueSheet(): string {
                 <button class="queue-remove" data-queue-remove="${start + i}" aria-label="Убрать из очереди: ${esc(track.title)}">
                   ${icon('remove')}
                 </button>
-              </div>`).join('')}
-          </div>` : '<div class="queue-caption">В очереди больше нет треков</div>'}
+              </div>`;
+          })}` : '<div class="queue-caption">В очереди больше нет треков</div>'}
       </div>
     </div>`;
 }
@@ -1737,7 +1715,7 @@ function syncUpdateButton(): void {
 
 function canUpdate(): boolean {
   if (authPhase !== 'open' || !showSettings) return false;
-  if (loadingAudio() || playerState.status === 'playing' || previewState === 'playing') {
+  if (loadingAudio() || playerState.status === 'playing' || previews.state === 'playing') {
     showToast('Поставьте музыку на паузу перед обновлением');
     return false;
   }
@@ -1834,9 +1812,9 @@ function renderSettingsModal(): string {
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:8px;font-size:13px">
-          <div>OPFS: <b>${quota.opfsSupported ? 'доступно' : 'недоступно'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
+          <div id="quota-info"><div>OPFS: <b>${quota.opfsSupported ? 'доступно' : 'недоступно'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
           <div>Доступно примерно: ${quota.quotaBytes ? formatBytes(Math.max(0, quota.quotaBytes - quota.usageBytes)) : 'нет данных'}</div>
-          <div>Постоянное хранение: ${quota.persisted ? 'включено' : 'не подтверждено'}</div>
+          <div>Постоянное хранение: ${quota.persisted ? 'включено' : 'не подтверждено'}</div></div>
           <button id="check-integrity" ${busy || !quota.opfsSupported ? 'disabled' : ''}>Проверить медиатеку</button>
           ${integrityReport ? integrityReport.length
             ? `<div class="log-box" role="status">Замечания (${integrityReport.length}):\n${esc(integrityReport.join('\n'))}</div>`
@@ -1873,7 +1851,9 @@ function render(): void {
   const settingsScroll = root.querySelector('#set-overlay .sheet')?.scrollTop ?? 0;
   const queueScroll = root.querySelector('#queue-overlay .sheet')?.scrollTop ?? 0;
 
+  dragging = null;
   list.disconnect();
+  queueList.disconnect();
   root.innerHTML = `
     <header class="topbar">
       <h1>${titles[activeTab]}</h1>
@@ -1917,7 +1897,6 @@ function render(): void {
   const toast = root.querySelector('.toast');
   if (toast && toast.textContent !== previousToast) toast.classList.add('opening');
   const queueSheet = root.querySelector('#queue-overlay .sheet');
-  if (queueSheet) queueSheet.scrollTop = queueScroll;
   const settingsSheet = root.querySelector('#set-overlay .sheet');
   if (settingsSheet) settingsSheet.scrollTop = settingsScroll;
   const playingSheet = root.querySelector<HTMLElement>('#np-overlay .sheet');
@@ -1927,6 +1906,7 @@ function render(): void {
   observeCovers(root);
   mountList();
   bindDomEvents();
+  if (queueSheet) queueSheet.scrollTop = queueScroll;
   syncPlaybackDom();
   restoreForm();
 }
@@ -1948,7 +1928,7 @@ function bindTrackMenu(trigger?: HTMLElement): void {
   if (!overlay) return;
   const closeMenu = () => {
     trackMenuId = null;
-    overlay.remove();
+    removeOverlay('track-menu-overlay');
     trigger?.focus({ preventScroll: true });
   };
   document.getElementById('track-menu-close')?.addEventListener('click', closeMenu);
@@ -1961,7 +1941,8 @@ function bindTrackMenu(trigger?: HTMLElement): void {
     if (!track) return;
     trackMenuId = null;
     showQueue = !playerState.currentTrack;
-    document.getElementById('track-menu-overlay')?.remove();
+    removeOverlay('track-menu-overlay');
+      if (!isDownloaded(track)) playingDownloads = false;
     if (next) engine.playNext(track);
     else engine.addToQueueEnd(track);
     if (!showQueue) showToast(next ? 'Трек сыграет следующим' : 'Трек добавлен в конец очереди', 'ok', 1800);
@@ -2044,7 +2025,7 @@ function bindTrackMenu(trigger?: HTMLElement): void {
 
 function openQueue(): void {
   trackMenuId = null;
-  document.getElementById('track-menu-overlay')?.remove();
+  removeOverlay('track-menu-overlay');
   showQueue = true;
   refreshQueueSheet();
 }
@@ -2052,35 +2033,35 @@ function openQueue(): void {
 function refreshQueueSheet(): void {
   const previous = document.getElementById('queue-overlay');
   const scroll = previous?.querySelector('.sheet')?.scrollTop ?? 0;
-  previous?.remove();
+  queueList.disconnect();
+  removeOverlay('queue-overlay');
   if (!showQueue) return;
   document.getElementById('app')?.insertAdjacentHTML('beforeend', renderQueueSheet());
   const sheet = document.querySelector<HTMLElement>('#queue-overlay .sheet');
   if (!sheet) return;
   if (!previous) sheet.parentElement?.classList.add('opening');
-  sheet.scrollTop = scroll;
   observeCovers(sheet);
   bindSwipe(sheet, 'sheet');
   bindQueueSheet();
+  sheet.scrollTop = scroll;
 }
 
 function bindQueueSheet(): void {
-  const closeQueue = () => {
+  const overlay = document.getElementById('queue-overlay');
+  if (!overlay) return;
+  queueList.mount(observeCovers, unobserveCovers);
+  overlay.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
+    const button = event.target.closest<HTMLElement>('#queue-close, [data-queue-play], [data-queue-remove]');
+    if (!button && event.target !== overlay) return;
+    if (button?.dataset.queueRemove !== undefined) {
+      engine.removeFromQueue(Number(button.dataset.queueRemove));
+      return;
+    }
     showQueue = false;
-    document.getElementById('queue-overlay')?.remove();
-  };
-  document.getElementById('queue-close')?.addEventListener('click', closeQueue);
-  document.getElementById('queue-overlay')?.addEventListener('click', (event) => {
-    if (event.target === event.currentTarget) closeQueue();
-  });
-  document.querySelectorAll<HTMLElement>('[data-queue-play]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      closeQueue();
-      void engine.playIndex(Number(btn.dataset.queuePlay), 'queue');
-    });
-  });
-  document.querySelectorAll<HTMLElement>('[data-queue-remove]').forEach((btn) => {
-    btn.addEventListener('click', () => engine.removeFromQueue(Number(btn.dataset.queueRemove)));
+    queueList.disconnect();
+    removeOverlay('queue-overlay');
+    if (button?.dataset.queuePlay !== undefined) void engine.playIndex(Number(button.dataset.queuePlay), 'queue');
   });
 }
 
@@ -2470,10 +2451,10 @@ function updateProgressDomOnly(state: PlayerStateSnapshot): void {
   if (scrubber) {
     const maxDur = state.duration > 0 ? state.duration : 100;
     scrubber.max = String(maxDur);
-    scrubber.value = String(Math.min(state.currentTime, maxDur));
+    if (scrubber !== dragging) scrubber.value = String(Math.min(state.currentTime, maxDur));
   }
   const curEl = document.getElementById('np-time-cur');
-  if (curEl) curEl.textContent = formatTime(state.currentTime);
+  if (curEl) curEl.textContent = formatTime(dragging && dragging === scrubber ? dragging.valueAsNumber : state.currentTime);
   const durEl = document.getElementById('np-time-dur');
   if (durEl) durEl.textContent = formatTime(state.duration);
 }
@@ -2502,7 +2483,7 @@ engine.subscribe((state) => {
 
   const changedTrack = prev.currentTrack?.id !== state.currentTrack?.id;
   if (changedTrack) storage.covers.pinned = state.currentTrack?.id;
-  if (changedTrack && showNowPlaying && !previewCandidate) syncNowPlayingTrack();
+  if (changedTrack && showNowPlaying && !previews.candidate) syncNowPlayingTrack();
   if (lyricsTrackId === state.currentTrack?.id) syncLyrics?.(state.currentTime);
 
   if (showQueue && (changedTrack || prev.currentIndex !== state.currentIndex ||
@@ -2526,7 +2507,7 @@ engine.subscribe((state) => {
     }
   }
   if (changedTrack || prev.status !== state.status) syncPlaybackDom();
-  else if (!previewCandidate) updateProgressDomOnly(state);
+  else if (!previews.candidate) updateProgressDomOnly(state);
 });
 
 diagLog.subscribe((entries) => {
@@ -2601,6 +2582,7 @@ function lockApp(): void {
   engine.stop();
   persistence.clear();
   list.disconnect();
+  queueList.disconnect();
   coverObserver?.disconnect();
   storage.covers.clear();
   coverColors.clear();
@@ -2672,7 +2654,7 @@ function renderLock(message = ''): void {
 }
 
 async function startApp(): Promise<void> {
-  const urlToken = takeUrlToken();
+  clearLegacyUrlToken();
   void registerApp((waiting) => {
     updateWaiting = waiting;
     syncUpdateButton();
@@ -2690,14 +2672,6 @@ async function startApp(): Promise<void> {
       enterLibrary();
       if (access === 'offline') showToast('Нет связи с источником. Скачанная музыка доступна.');
       return;
-    }
-    if (urlToken) {
-      const verified = await verifyPasscode(relay, urlToken);
-      if (verified !== 'invalid') {
-        enterLibrary(verified === 'accepted' ? urlToken : undefined);
-        return;
-      }
-      message = 'Пароль из ссылки не подошёл. Введите пароль вручную.';
     }
   } catch {
     message = 'Не удалось проверить доступ. Подключитесь к сети и попробуйте войти.';
@@ -2732,7 +2706,7 @@ app?.addEventListener('click', (event) => {
   if (!action.closest('.page')) return;
   if (data.searchRetry !== undefined) return void handleSearch();
   if (data.playLocalId) {
-    if (data.playLocalId === playerState.currentTrack?.id && !previewCandidate) return void engine.togglePlayPause();
+    if (data.playLocalId === playerState.currentTrack?.id && !previews.candidate) return void engine.togglePlayPause();
     const index = tracks.findIndex((track) => track.id === data.playLocalId);
     if (index >= 0) playList(tracks, index);
     return;
@@ -2742,11 +2716,7 @@ app?.addEventListener('click', (event) => {
     const index = items.findIndex((candidate) => candidate.id === (data.previewId || data.saveId));
     if (index < 0) return;
     if (data.saveId) return void saveCandidate(items[index]);
-    previewQueue = [...items];
-    if (previewCandidate?.id === items[index].id) {
-      previewIndex = index;
-      togglePreview();
-    } else void playPreview(index);
+    previews.select(items, index);
     return;
   }
   if (data.trackMenu) return openTrackMenu(action);

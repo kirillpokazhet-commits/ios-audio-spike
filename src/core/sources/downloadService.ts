@@ -101,7 +101,7 @@ export async function downloadCandidateToLibrary(
   onSaving?: () => void
 ): Promise<DownloadResult> {
   if (provider.requiresRelay && !config.relayUrl.trim()) throw new Error('Укажите Relay URL в настройках');
-  const url = provider.buildDownloadRequestUrl(candidate, { ...config, relayToken: '' });
+  const url = provider.buildDownloadRequestUrl(candidate, config);
   diagLog.log('SEARCH', 'Скачивание: ' + candidate.title);
   const audio = new AbortController();
   const cover = new AbortController();

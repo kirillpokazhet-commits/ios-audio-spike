@@ -11,7 +11,7 @@ test('large list renders a batch while playback can access the entire sorted que
   const selected = selectTracks(tracks, null, '', 'recent');
   const list = new ProgressiveList();
   let rendered = 0;
-  const html = list.render('all', selected.length, (i) => {
+  const html = list.render(selected.length, (i) => {
     rendered++;
     return trackRow(selected[i], i, false, '', '');
   });
@@ -23,7 +23,7 @@ test('large list renders a batch while playback can access the entire sorted que
   const filtered = selectTracks(tracks, null, 'Song 12', 'title');
   assert.equal(filtered.length, 11);
   assert.equal(filtered[0].id, '12');
-  assert.doesNotMatch(list.render('filter', 11, i => String(i)), /data-more-rows/);
+  assert.doesNotMatch(list.render(11, i => String(i)), /data-more-rows/);
   assert.equal(trackCount(11), '11 треков');
 });
 
@@ -39,4 +39,17 @@ test('playlist rows escape metadata and preserve absolute indices', () => {
   assert.doesNotMatch(row, /<img/);
   assert.match(row, /A &amp; B/);
   assert.match(row, /data-play-pl-idx="718"/);
+});
+
+test('virtual rows stay in bounds during fast jumps, filtering and reverse scrolling', () => {
+  const { windowStart } = require('../src/ui/progressiveList.ts');
+  for (const total of [61, 75, 998, 1000, 2500]) {
+    for (let i = total - 1; i >= 0; i--) {
+      const start = windowStart(i, total);
+      assert.ok(start >= 0 && start + 60 <= total);
+      assert.ok(start <= i && i < start + 60);
+    }
+    assert.equal(windowStart(-100, total), 0);
+    assert.equal(windowStart(total + 50, total), total - 60);
+  }
 });

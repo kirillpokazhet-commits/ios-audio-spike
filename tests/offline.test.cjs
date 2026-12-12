@@ -47,8 +47,10 @@ test('overlapping refreshes publish only the latest snapshot, preserve queue int
   const next = refresh();
   first.resolve(1);
   await Promise.all([pending, next]);
-  assert.deepEqual(results, [[2, true]]);
+  assert.deepEqual(results, [[2, true, false]]);
   await assert.rejects(refresh(), /db/);
   await refresh();
-  assert.deepEqual(results[1], [4, false]);
+  assert.deepEqual(results[1], [4, false, false]);
+  await refresh(true, 'download');
+  assert.deepEqual(results[2], [5, true, true]);
 });

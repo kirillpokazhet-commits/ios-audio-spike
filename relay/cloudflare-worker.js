@@ -1,4 +1,5 @@
 import { collectionResponse, parseImusicTracks } from './imusic.js';
+import { issueTicket, validTicket } from './stream-ticket.js';
 import { fetchAllowed, isAllowedHost, isAllowedMuzonovHost, validMirror } from './upstream.js';
 import { parseMuzonovTracks } from './policy.js';
 /**
@@ -47,10 +48,15 @@ async function handleRequest(request, env) {
     }
 
     if (expectedToken) {
-      const provided = request.headers.get('X-Personal-Token') || reqUrl.searchParams.get('token') || '';
-      if (provided !== expectedToken) {
+      const provided = request.headers.get('X-Personal-Token');
+      if (provided !== expectedToken && !await validTicket(reqUrl, expectedToken, request.method)) {
         return Response.json({ error: 'Требуется корректный личный токен доступа (⚙️ Настройки)' }, { status: 401, headers: CORS_HEADERS });
       }
+    }
+
+    if (reqUrl.pathname === '/api/stream-ticket') {
+      const ticket = await issueTicket(reqUrl, expectedToken);
+      return Response.json(ticket ?? { error: 'Недопустимый трек' }, { status: ticket ? 200 : 400, headers: CORS_HEADERS });
     }
 
     if (reqUrl.pathname === '/api/auth/verify') {

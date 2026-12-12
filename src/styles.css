@@ -468,6 +468,8 @@ input[type='file'] { display: none; }
 }
 
 .track-row { padding-right: 4px; }
+[data-progressive] { overflow-anchor: none; }
+[data-progressive] [data-dl-id] { white-space: nowrap; }
 
 .playing, .check-item.checked {
   background: var(--soft);

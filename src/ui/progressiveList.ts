@@ -1,63 +1,86 @@
 const batchSize = 60;
 
+export function windowStart(firstVisible: number, total: number): number {
+  // Reuse overlapping rows and leave a buffer on both sides of the viewport.
+  return Math.max(0, Math.min(total - batchSize, Math.floor(firstVisible / 15) * 15 - 15));
+}
+
 export class ProgressiveList {
-  private key = '';
-  private shown = 0;
   private total = 0;
   private row?: (index: number) => string;
-  private observer?: IntersectionObserver;
+  private cleanup?: () => void;
 
-  // Reopening the same view after an edit must retain enough rows for its scroll position.
-  render(key: string, total: number, row: (index: number) => string): string {
+  constructor(private name: 'library' | 'queue' = 'library') {}
+
+  render(total: number, row: (index: number) => string): string {
     this.disconnect();
-    this.shown = Math.min(total, this.key === key ? Math.max(batchSize, this.shown) : batchSize);
-    this.key = key;
     this.total = total;
     this.row = row;
-    const more = this.shown < total ? '<button type="button" data-more-rows>Показать ещё</button>' : '';
-    return `<div class="track-list" data-progressive>${this.rows(0)}${more}</div>`;
+    const more = total > batchSize ? ' data-more-rows' : '';
+    return `<div class="track-list" data-progressive="${this.name}"${more}>${this.rows(0, Math.min(total, batchSize))}</div>`;
   }
 
-  private rows(from: number): string {
+  private rows(from: number, to: number): string {
     let html = '';
-    for (let i = from; i < this.shown; i++) html += this.row!(i);
+    for (let i = from; i < to; i++) html += this.row!(i);
     return html;
   }
 
-  mount(prepare: (fragment: DocumentFragment) => void): void {
-    const button = document.querySelector<HTMLButtonElement>('[data-progressive] > [data-more-rows]');
-    if (!button) return;
-    const append = () => {
-      if (!button.isConnected || this.shown >= this.total) return;
-      const start = this.shown;
-      this.shown = Math.min(this.total, start + batchSize);
+  mount(prepare: (fragment: DocumentFragment) => void, release: (row: Element) => void): void {
+    const list = document.querySelector<HTMLElement>(`[data-progressive="${this.name}"][data-more-rows]`);
+    if (!list || !this.row) return;
+    const sheet = list.closest<HTMLElement>('.sheet');
+    const scroller = sheet ?? window;
+    let start = 0;
+    let stride = 0;
+    let frame = 0;
+    const insert = (from: number, to: number, before: boolean) => {
+      if (to <= from) return;
       const template = document.createElement('template');
-      template.innerHTML = this.rows(start);
-      const first = template.content.firstElementChild as HTMLElement | null;
-      const focused = document.activeElement === button;
+      template.innerHTML = this.rows(from, to);
       prepare(template.content);
-      button.before(template.content);
-      if (focused && first) {
-        first.tabIndex = -1;
-        first.focus({ preventScroll: true });
-      }
-      if (this.shown >= this.total) {
-        button.remove();
-        this.disconnect();
-      }
+      if (before) list.prepend(template.content);
+      else list.append(template.content);
     };
-    button.addEventListener('click', append);
-    if (typeof IntersectionObserver !== 'undefined') {
-      this.observer = new IntersectionObserver((entries) => {
-        if (entries.some((entry) => entry.isIntersecting) && document.activeElement !== button) append();
-      }, { rootMargin: '800px 0px' });
-      this.observer.observe(button);
-    }
+    const move = (next: number) => {
+      const delta = next - start;
+      for (let i = 0; i < Math.min(batchSize, Math.abs(delta)); i++) {
+        const node = (delta > 0 ? list.firstElementChild : list.lastElementChild)!;
+        release(node);
+        node.remove();
+      }
+      if (delta > 0) insert(Math.max(next, start + batchSize), next + batchSize, false);
+      if (delta < 0) insert(next, Math.min(start, next + batchSize), true);
+      start = next;
+      list.style.paddingTop = start * stride + 'px';
+      list.style.paddingBottom = (this.total - start - batchSize) * stride + 'px';
+    };
+    const update = () => {
+      frame = 0;
+      if (!stride || !list.isConnected) return;
+      const offset = (sheet?.getBoundingClientRect().top ?? 0) - list.getBoundingClientRect().top;
+      const next = windowStart(offset / stride, this.total);
+      if (next !== start) move(next);
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
+    const measure = () => {
+      stride = list.children[1].getBoundingClientRect().top - list.children[0].getBoundingClientRect().top;
+      if (stride > 0) move(start);
+      schedule();
+    };
+    measure();
+    scroller.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', measure);
+    this.cleanup = () => {
+      cancelAnimationFrame(frame);
+      scroller.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', measure);
+    };
   }
 
   disconnect(): void {
-    this.observer?.disconnect();
-    this.observer = undefined;
+    this.cleanup?.();
+    this.cleanup = undefined;
     this.row = undefined;
   }
 }
