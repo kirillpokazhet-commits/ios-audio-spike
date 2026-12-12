@@ -22,12 +22,14 @@ export async function searchSources(
       signal.removeEventListener('abort', cancel);
     }
   }));
-  if (signal.aborted) return [];
+  if (signal.aborted) return { items: [], unavailable: [] };
   const items = deduplicateCandidates(results.flatMap((result) => result.status === 'fulfilled' ? result.value : []));
   const failure = results.find((result) => result.status === 'rejected');
   if (!items.length && failure?.status === 'rejected') {
     if (failure.reason?.name === 'AbortError') throw new Error('Поиск занял слишком много времени. Повторите запрос.');
     throw failure.reason;
   }
-  return items;
+  const unavailable = selected.filter((_, index) => results[index].status === 'rejected')
+    .map(provider => provider.name || provider.id);
+  return { items, unavailable };
 }

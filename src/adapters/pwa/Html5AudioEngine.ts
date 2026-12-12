@@ -381,6 +381,17 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.queueChanged();
   }
 
+  moveUpcoming(from: number, to: number): boolean {
+    const valid = (index: number) => Number.isInteger(index) && index > this.currentIndex && index < this.activeQueue.length;
+    if (!valid(from) || !valid(to) || from === to) return false;
+    const [entry] = this.activeQueue.splice(from, 1);
+    this.activeQueue.splice(to, 0, entry);
+    // Keep the unshuffled playlist intact while editing a shuffled run.
+    if (!this.shuffle) this.originalQueue = this.activeQueue.slice();
+    this.queueChanged();
+    return true;
+  }
+
   removeFromQueue(index: number): void {
     if (!Number.isInteger(index) || index < 0 || index >= this.activeQueue.length || index === this.currentIndex) return;
     const [entry] = this.activeQueue.splice(index, 1);

@@ -13,7 +13,8 @@ test('unified search retains successful results when another provider fails', as
   ];
   const signal = new AbortController().signal;
   const result = await searchSources(providers, 'all', 'Test', config, signal);
-  assert.equal(result[0].title,'Test');
+  assert.equal(result.items[0].title,'Test');
+  assert.deepEqual(result.unavailable,['audius']);
   await assert.rejects(searchSources(providers, 'audius', 'Test', config, signal), /offline/);
 });
 
@@ -29,5 +30,14 @@ test('a new query cancels all sources and a late response cannot replace results
   assert.equal(signals.length, 3);
   assert.ok(signals.every(signal => signal.aborted));
   gate.resolve([song]);
-  assert.deepEqual(await pending, []);
+  assert.deepEqual(await pending, {items:[],unavailable:[]});
+});
+
+test('empty search is distinct from a failed source', async () => {
+  const provider = {id:'audius',search: async () => []};
+  const signal = new AbortController().signal;
+  assert.deepEqual(await searchSources([provider], 'all','x',config,signal), {items:[],unavailable:[]});
+  await assert.rejects(searchSources([provider,{id:'imusic', search: async () => {
+    throw new DOMException('timeout','AbortError');
+  }}], 'all','x',config,signal), /много времени/);
 });

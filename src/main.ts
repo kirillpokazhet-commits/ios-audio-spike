@@ -1,9 +1,12 @@
 import imusicCatalog from '../relay/collections.json';
 import './styles.css';
+import { DownloadActivity } from './ui/downloadActivity';
+import { connectionNotice, requestError, searchFeedback } from './ui/network';
 import { captureFormState } from './ui/formState';
 import { bindSwipe } from './ui/swipe';
 import { ProgressiveList } from './ui/progressiveList';
-import { sortOptions, type LibrarySort, artistKey, artistName, trackCount, groupArtists, selectTracks, trackRow } from './ui/library';
+import { type LibraryView, type LibrarySort, groupKey, artistName, albumName, trackCount, groupLibrary, filterTracks, selectTracks, trackRow } from './ui/library';
+import { libraryPage, playlistPage, playlistIndex } from './ui/libraryPages';
 import { icon } from './ui/icons';
 import { esc, formatBytes, formatTime } from './ui/format';
 import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
@@ -94,8 +97,10 @@ let playerState: PlayerStateSnapshot = engine.getState();
 let logs: DiagnosticLogEntry[] = diagLog.getEntries();
 
 let libraryFilter = '';
-let libraryView: 'tracks' | 'artists' = 'tracks';
-let selectedArtist: string | null = null;
+let playlistFilter = '';
+let groupScroll = 0;
+let libraryView: LibraryView = 'tracks';
+let selectedGroup: string | null = null;
 let filterOpen = false;
 const SORT_KEY = 'gem_music_library_sort_v1';
 let librarySort: LibrarySort = 'recent';
@@ -109,13 +114,15 @@ let searchQuery = '';
 let searchResults: ExternalTrackCandidate[] = [];
 let isSearching = false;
 let searchError: string | null = null;
-const downloads = new Map<string, AbortController>();
-const downloadProgressMap = new Map<string, string>();
+const transfers = new DownloadActivity();
+let emptySearch = false;
+let unavailableSources: string[] = [];
 
 let playlistModalTrackId: string | null = null;
 let trackMenuId: string | null = null;
 let editingTrack: Pick<LocalTrack, 'id' | 'title' | 'artist' | 'album'> | null = null;
 let showQueue = false;
+let editingQueue = false;
 let showNowPlaying = false;
 let lyricsTrackId: string | null = null;
 let syncLyrics: ((time: number) => void) | null = null;
@@ -304,7 +311,8 @@ const refreshLibrary = libraryRefresh(async () => {
   if (syncQueueIfIdle && playerState.queueLength === 0 && tracks.length > 0) {
     engine.setQueue(tracks);
   }
-  if (downloadsOnly) updateLibraryResults();
+  const firstTrack = document.querySelector('#library-results [data-empty-action]') && libraryScope().length;
+  if (downloadsOnly && !firstTrack) updateLibraryResults();
   else render();
 });
 
@@ -414,7 +422,7 @@ async function handleExportTrack(trackId: string): Promise<void> {
 }
 
 async function checkLibrary(): Promise<void> {
-  if (backupBusy || importingFiles || downloadProgressMap.size) {
+  if (backupBusy || importingFiles || transfers.active.size) {
     return showToast('Дождитесь завершения загрузок и импорта');
   }
   backupBusy = true;
@@ -534,6 +542,8 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
 let activeSearch: AbortController | undefined;
 
 function cancelSearch(): void {
+  emptySearch = false;
+  unavailableSources = [];
   activeSearch?.abort();
   activeSearch = undefined;
   isSearching = false;
@@ -559,17 +569,20 @@ async function handleSearch(): Promise<void> {
   const request = new AbortController();
   activeSearch = request;
   isSearching = true;
+  emptySearch = false;
+  unavailableSources = [];
   searchResults = [];
   searchError = null;
   syncSearchResults();
   try {
-    const items = await searchSources(providers, selectedProviderId, query, sourceConfig, request.signal);
+    const { items, unavailable } = await searchSources(providers, selectedProviderId, query, sourceConfig, request.signal);
     if (request !== activeSearch) return;
     searchResults = items;
-    if (!items.length) searchError = 'Ничего не найдено. Попробуйте изменить запрос.';
+    emptySearch = !items.length;
+    unavailableSources = unavailable;
   } catch (error) {
     if (request !== activeSearch) return;
-    searchError = navigator.onLine === false ? 'Нет сети. Скачанные треки доступны без интернета.' : storageError(error);
+    searchError = requestError(error);
     diagLog.log('ERROR', 'Ошибка поиска — ' + searchError);
   } finally {
     if (request === activeSearch) {
@@ -584,15 +597,18 @@ async function saveCandidate(candidate: ExternalTrackCandidate): Promise<void> {
   try {
     await storage.saveRemoteTrack(candidate);
     await refreshLibrary(true);
+    showToast(`В медиатеке · «${candidate.title}»`, 'ok', 2200);
   } catch {
     showToast('Не удалось добавить трек в медиатеку', 'err');
   }
 }
 
 function syncDownload(candidate: ExternalTrackCandidate): void {
+  if (authPhase !== 'open') return;
+  transfers.sync();
   const id = CSS.escape(candidate.id);
   const local = findLocalBySourceId(candidate.id);
-  const busy = downloadProgressMap.has(candidate.id);
+  const busy = transfers.active.has(candidate.id);
   document.querySelectorAll<HTMLElement>(`[data-dl-id="${id}"]`).forEach(button => {
     const row = button.closest('.search-result');
     if (row && local) {
@@ -630,59 +646,53 @@ function syncDownload(candidate: ExternalTrackCandidate): void {
 }
 
 async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promise<void> {
-  if (downloadProgressMap.has(candidate.id)) {
-    downloads.get(candidate.id)?.abort();
+  if (transfers.active.has(candidate.id)) {
+    transfers.active.get(candidate.id)?.controller?.abort();
     return;
   }
   if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
-  if (downloadProgressMap.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
+  if (transfers.active.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
   if (!navigator.storage?.getDirectory) return showToast('Браузер не поддерживает хранение аудио (OPFS).', 'err');
   const local = findLocalBySourceId(candidate.id);
-  if (local && isDownloaded(local)) return;
+  if (local && isDownloaded(local)) {
+    transfers.failed.delete(candidate.id);
+    transfers.sync();
+    return showToast('Трек уже скачан');
+  }
   const provider = providers.find((p) => p.id === candidate.sourceId);
   if (!provider) return showToast('Источник трека недоступен', 'err');
 
-  searchError = null;
   const controller = new AbortController();
-  downloads.set(candidate.id, controller);
-  downloadProgressMap.set(candidate.id, '0%');
+  transfers.begin(candidate, controller);
+  let failure: string | undefined;
   syncDownload(candidate);
   let frame = 0;
 
   try {
     const result = await downloadCandidateToLibrary(candidate, provider, sourceConfig, storage, (p) => {
       const label = p.percent !== null ? `${p.percent}%` : formatBytes(p.loadedBytes);
-      if (downloadProgressMap.get(candidate.id) === label) return;
-      downloadProgressMap.set(candidate.id, label);
-      if (!frame) frame = requestAnimationFrame(() => {
-        frame = 0;
-        document.querySelectorAll(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach(btn => {
-          btn.textContent = downloadProgressMap.get(candidate.id) + ' ×';
+      if (transfers.progress(candidate.id, label) && !frame) {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          transfers.paint(candidate.id);
         });
-      });
+      }
     }, local?.id, controller.signal, () => {
       cancelAnimationFrame(frame);
-      downloads.delete(candidate.id);
-      downloadProgressMap.set(candidate.id, 'Запись…');
-      document.querySelectorAll<HTMLButtonElement>(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
-        btn.disabled = true;
-        btn.textContent = 'Запись…';
-        btn.setAttribute('aria-label', 'Сохранение трека');
-      });
+      transfers.saving(candidate.id);
+      transfers.paint(candidate.id);
+      transfers.sync();
     });
     await refreshLibrary(true, 'download');
-    if (result.duplicate) {
-      showToast(`Уже в медиатеке (дубль SHA-256): «${result.track.title}»`, 'info');
-    }
+    showToast(result.duplicate ? `Уже в медиатеке · «${result.track.title}»` : `Скачано · «${result.track.title}»`, 'ok', 2300);
   } catch (err) {
     if (controller.signal.aborted) return showToast('Загрузка отменена');
-    const message = `Не удалось скачать "${candidate.title}": ${storageError(err)}`;
-    diagLog.log('ERROR', message);
-    showToast(message, 'err');
+    failure = requestError(err);
+    diagLog.log('ERROR', `Не удалось скачать «${candidate.title}». ${failure}`);
+    showToast(`Не удалось скачать «${candidate.title}». Повторите в «Скачанных».`, 'err');
   } finally {
     cancelAnimationFrame(frame);
-    downloadProgressMap.delete(candidate.id);
-    downloads.delete(candidate.id);
+    transfers.finish(candidate.id, failure);
     syncDownload(candidate);
   }
 }
@@ -692,7 +702,8 @@ function findLocalBySourceId(sourceTrackId: string): LocalTrack | undefined {
 }
 
 function getPlaylistTracks(pl: Playlist): LocalTrack[] {
-  return pl.trackIds.map((id) => tracksById.get(id)).filter((t): t is LocalTrack => Boolean(t));
+  const items = pl.trackIds.map((id) => tracksById.get(id)).filter((t): t is LocalTrack => Boolean(t));
+  return filterTracks(items, playlistFilter);
 }
 
 function trackCoverUrl(track: LocalTrack): string | undefined {
@@ -745,8 +756,9 @@ function renderCover(track: LocalTrack | ExternalTrackCandidate | null, player =
 }
 
 function downloadButton(id: string, withLabel = false): string {
-  const progress = downloadProgressMap.get(id);
-  const cancel = downloads.has(id);
+  const job = transfers.active.get(id);
+  const progress = job?.progress;
+  const cancel = job?.controller;
   const label = cancel ? 'Отменить загрузку' : progress || 'Скачать';
   return `<button class="sm primary" data-dl-id="${esc(id)}" title="${esc(label)}" aria-label="${esc(label)}" ${progress && !cancel ? 'disabled' : ''}>
     ${progress ? esc(progress) + (cancel ? ' ×' : '') : icon('download') + (withLabel ? ' Скачать' : '')}
@@ -765,7 +777,7 @@ function libraryScope(): LocalTrack[] {
 }
 
 function getLibraryTracks(scope = libraryScope()): LocalTrack[] {
-  return selectTracks(scope, selectedArtist, libraryFilter, librarySort);
+  return selectTracks(scope, selectedGroup, libraryFilter, librarySort, libraryView);
 }
 
 const list = new ProgressiveList();
@@ -791,14 +803,15 @@ function renderLibraryResults(visible: LocalTrack[], scope: LocalTrack[], artist
     </div>`;
   }
   if (!artistCards) return renderTracks(visible);
-  const groups = groupArtists(visible, scope);
+  const groups = groupLibrary(visible, scope, libraryView);
+  const albums = libraryView === 'albums';
   return list.render(groups.length, (i) => {
     const [artist, { first, count }] = groups[i];
-    return `<button type="button" class="pl-card artist-card" data-artist="${esc(artist)}">
+    return `<button type="button" class="pl-card artist-card${albums ? ' album-card' : ''}" data-artist="${esc(artist)}">
       <span class="cover">${renderCover(first)}</span>
       <span class="track-meta">
-        <span class="track-title">${esc(artistName(first))}</span>
-        <span class="track-sub">${trackCount(count)}</span>
+        <span class="track-title">${esc(albums ? albumName(first) : artistName(first))}</span>
+        <span class="track-sub">${albums ? esc(artistName(first)) + ' · ' : ''}${trackCount(count)}</span>
       </span>
       ${icon('back')}
     </button>`;
@@ -835,14 +848,13 @@ function updateLibraryResults(): void {
   if (!results) return;
   const scope = libraryScope();
   const visible = getLibraryTracks(scope);
-  const count = document.querySelector('.library-count');
-  if (count) count.textContent = trackCount(visible.length);
+  document.querySelectorAll('.library-count').forEach(count => count.textContent = trackCount(visible.length));
   document.querySelectorAll<HTMLButtonElement>('#btn-play-all, #btn-shuffle-all').forEach((button) => {
     button.disabled = !visible.length;
   });
   list.disconnect();
   unobserveCovers(results);
-  results.innerHTML = renderLibraryResults(visible, scope, libraryView === 'artists' && !selectedArtist);
+  results.innerHTML = renderLibraryResults(visible, scope, libraryView !== 'tracks' && !selectedGroup);
   markPlaying(results);
   observeCovers(results);
   mountList();
@@ -850,114 +862,47 @@ function updateLibraryResults(): void {
 
 function renderLibraryTab(): string {
   const scope = libraryScope();
-  if (selectedArtist !== null && !scope.some((track) => artistKey(track) === selectedArtist)) selectedArtist = null;
+  if (selectedGroup !== null && !scope.some(track => groupKey(track, libraryView) === selectedGroup)) selectedGroup = null;
   const visible = getLibraryTracks(scope);
-  const artistDetail = selectedArtist !== null;
-  const artistCards = libraryView === 'artists' && !artistDetail;
+  const detail = selectedGroup !== null;
+  return libraryPage({
+    scope, visible, detail, libraryView, librarySort, libraryFilter, filterOpen,
+    results: renderLibraryResults(visible, scope, libraryView !== 'tracks' && !detail),
+  });
+}
 
-  return `
-    <div class="page${artistDetail ? ' artist-detail' : ''}">
-      ${artistDetail ? `
-      <div class="action-bar artist-heading">
-        <button id="btn-artist-back" class="sm">${icon('back')} Назад</button>
-        <strong>${esc(artistName(visible[0]))}</strong>
-      </div>` : `
-      <button id="btn-home-open-search" class="home-search-btn" type="button">
-        ${icon('search')}
-        <span>Найти музыку...</span>
-      </button>`}
-
-      ${artistCards ? '' : `<div class="action-bar">
-        <button id="btn-play-all" class="primary" ${visible.length === 0 ? 'disabled' : ''}>${icon('play')} Слушать всё</button>
-        <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
-      </div>`}
-
-      ${scope.length && !artistDetail ? `
-        <div class="library-tools">
-          <div class="library-toolbar">
-            <div class="library-segments" role="group" aria-label="Вид медиатеки">
-              <button data-library-view="tracks" aria-pressed="${libraryView === 'tracks'}">Треки</button>
-              <button data-library-view="artists" aria-pressed="${libraryView === 'artists'}">Исполнители</button>
-            </div>
-            <span class="library-count">${trackCount(visible.length)}</span>
-            ${artistCards ? '' : `<label class="sort-picker" title="${sortOptions[librarySort]}">
-              ${icon('sort')} <span>${librarySort === 'recent' ? 'Сортировка' : librarySort === 'title' ? 'Название' : 'Исполнитель'}</span>
-              <select id="lib-sort" aria-label="Сортировка">
-                ${Object.entries(sortOptions).map(([value, label]) =>
-                  `<option value="${value}" ${librarySort === value ? 'selected' : ''}>${label}</option>`).join('')}
-              </select>
-            </label>`}
-            <button id="lib-filter-toggle" aria-controls="lib-filter" aria-expanded="${filterOpen}" aria-label="Фильтр по трекам" title="Поиск по моим трекам">${icon('filter')}</button>
-          </div>
-          <div class="filter-panel" ${filterOpen ? '' : 'inert'}>
-            <div><input id="lib-filter" class="text-input" type="search" placeholder="Поиск по моим трекам" aria-label="Поиск по моим трекам" value="${esc(libraryFilter)}" /></div>
-          </div>
-        </div>` : ''}
-
-      <div id="library-results">${renderLibraryResults(visible, scope, artistCards)}</div>
-    </div>
-  `;
+function playlistResults(items: LocalTrack[], pl: Playlist): string {
+  if (items.length) return renderTracks(items, true);
+  if (playlistFilter.trim()) return `<div class="empty-state" role="status">В плейлисте ничего не найдено.
+    <button data-clear-playlist>Сбросить поиск</button></div>`;
+  return `<div class="empty-state"><span class="pl-art ${pl.isSystem ? 'favorites' : ''}">${icon(pl.isSystem ? 'heart' : 'folder')}</span>
+    <h2>Здесь пока нет треков</h2>Откройте меню «…» у песни в медиатеке и выберите «Добавить в плейлист».
+    <button data-go-library>К медиатеке</button></div>`;
 }
 
 function renderPlaylistsTab(): string {
-  if (selectedPlaylistId) {
-    const pl = playlists.find((p) => p.id === selectedPlaylistId);
-    if (!pl) {
-      selectedPlaylistId = null;
-      return renderPlaylistsTab();
-    }
-    const plTracks = getPlaylistTracks(pl);
-    return `
-      <div class="page playlist-detail">
-        <div class="action-bar playlist-title">
-          <button id="btn-pl-back" class="sm">${icon('back')} Назад</button>
-          <strong style="font-size:17px;flex:1">${esc(pl.name)} (${plTracks.length})</strong>
-          ${!pl.isSystem ? `
-            <button id="btn-pl-rename" class="sm" aria-label="Переименовать плейлист" title="Переименовать">${icon('edit')}</button>
-            <button id="btn-pl-delete" class="sm danger" aria-label="Удалить плейлист" title="Удалить">${icon('trash')}</button>` : ''}
-        </div>
-        ${!pl.isSystem ? `<form id="pl-rename-form" hidden>
-          <input id="pl-rename-input" class="text-input" value="${esc(pl.name)}" aria-label="Новое название плейлиста" required />
-          <button type="submit" class="primary" aria-label="Сохранить название">${icon('check')}</button>
-          <button type="button" id="pl-rename-cancel" aria-label="Отменить">${icon('close')}</button>
-        </form>` : ''}
-        <div class="action-bar">
-          <button id="btn-pl-play" class="primary" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('play')} Играть</button>
-          <button id="btn-pl-shuffle" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
-        </div>
-        ${
-          plTracks.length === 0
-            ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>${icon('addPlaylist')} «Добавить в плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
-            : renderTracks(plTracks, true)
-        }
-      </div>
-    `;
+  const pl = playlists.find(p => p.id === selectedPlaylistId);
+  if (!pl) {
+    selectedPlaylistId = null;
+    return playlistIndex(playlists);
   }
+  const items = getPlaylistTracks(pl);
+  return playlistPage(pl, playlistFilter, items.length, playlistResults(items, pl));
+}
 
-  return `
-    <div class="page">
-      <div class="input-row">
-        <input id="new-pl-name" class="text-input" type="text" placeholder="Название нового плейлиста..." />
-        <button id="btn-create-pl" class="primary">${icon('plus')} Создать</button>
-      </div>
-      <div class="track-list">
-        ${playlists
-          .map(
-            (pl) => `
-            <div class="pl-card" data-select-pl="${esc(pl.id)}">
-              <span class="pl-art ${pl.isSystem ? 'favorites' : ''}">${icon(pl.isSystem ? 'heart' : 'folder')}</span>
-              <div>
-                <div class="track-title">${esc(pl.name)}</div>
-                <div class="track-sub">${pl.trackIds.length} треков</div>
-              </div>
-              ${icon('back')}
-            </div>
-          `
-          )
-          .join('')}
-      </div>
-    </div>
-  `;
+function updatePlaylistResults(): void {
+  const pl = playlists.find(p => p.id === selectedPlaylistId);
+  const results = document.getElementById('pl-results');
+  if (!pl || !results) return;
+  const items = getPlaylistTracks(pl);
+  document.getElementById('pl-count')!.textContent = trackCount(items.length);
+  document.querySelectorAll<HTMLButtonElement>('#btn-pl-play, #btn-pl-shuffle').forEach(b => b.disabled = !items.length);
+  list.disconnect();
+  unobserveCovers(results);
+  results.innerHTML = playlistResults(items, pl);
+  markPlaying(results);
+  observeCovers(results);
+  mountList();
 }
 
 type CollectionCard = {
@@ -1007,7 +952,7 @@ async function openCollection(card: CollectionCard): Promise<void> {
     collection.items = items;
   } catch (err) {
     if (collection !== view) return;
-    collection.error = err instanceof Error ? err.message : 'Не удалось загрузить подборку';
+    collection.error = requestError(err);
   }
   if (activeTab === 'search') render();
 }
@@ -1076,7 +1021,7 @@ function renderCandidates(items: ExternalTrackCandidate[]): string {
                   ${local && isDownloaded(local) && previews.candidate?.id !== c.id
                     ? `<button class="sm" data-play-local-id="${esc(local.id)}" aria-label="Воспроизвести">${icon('play')}</button>`
                     : `<button class="sm" data-preview-id="${esc(c.id)}" title="Превью" aria-label="Превью">${icon('play')}</button>`}
-                  ${local ? '' : `<button class="sm" data-save-id="${esc(c.id)}" title="В медиатеку" aria-label="В медиатеку" ${downloadProgressMap.has(c.id) ? 'disabled' : ''}>${icon('plus')}</button>`}
+                  ${local ? '' : `<button class="sm" data-save-id="${esc(c.id)}" title="В медиатеку" aria-label="В медиатеку" ${transfers.active.has(c.id) ? 'disabled' : ''}>${icon('plus')}</button>`}
                   ${local ? downloadStatus(local) : downloadButton(c.id)}
                 </div>
                 ${local ? `<div class="saved-actions">
@@ -1092,10 +1037,8 @@ function renderCandidates(items: ExternalTrackCandidate[]): string {
 }
 
 function renderSearchResults(): string {
-  if (searchError) return `<div class="banner err" id="search-error" role="status">
-    ${esc(searchError)} <button type="button" data-search-retry>Повторить</button>
-  </div>`;
-  return searchResults.length ? renderCandidates(searchResults) : '';
+  return searchFeedback(isSearching, searchError, unavailableSources, emptySearch) +
+    (searchResults.length ? renderCandidates(searchResults) : '');
 }
 
 function renderSearchTab(): string {
@@ -1125,7 +1068,7 @@ function renderSearchTab(): string {
       }
 
       <form id="search-form" class="input-row">
-        <input id="search-input" class="text-input" type="search" placeholder="Исполнитель или название песни..." value="${esc(searchQuery)}" />
+        <input id="search-input" aria-label="Поиск музыки" enterkeyhint="search" class="text-input" type="search" placeholder="Исполнитель или название песни..." value="${esc(searchQuery)}" />
         <button type="submit" class="primary" aria-label="${isSearching ? 'Поиск' : 'Найти'}" ${isSearching ? 'disabled' : ''}>${isSearching ? icon('loading') : 'Найти'}</button>
       </form>
 
@@ -1443,7 +1386,7 @@ function previewActions(candidate: ExternalTrackCandidate): string {
   const local = findLocalBySourceId(candidate.id);
   const save = local
     ? `<button disabled>${icon('check')} В медиатеке</button>`
-    : `<button id="np-save" ${downloadProgressMap.has(candidate.id) ? 'disabled' : ''}>${icon('plus')} В медиатеку</button>`;
+    : `<button id="np-save" ${transfers.active.has(candidate.id) ? 'disabled' : ''}>${icon('plus')} В медиатеку</button>`;
   const download = local && isDownloaded(local)
     ? `<button disabled>${icon('check')} Скачано</button>`
     : downloadButton(candidate.id, true);
@@ -1637,28 +1580,36 @@ function renderQueueSheet(): string {
   if (!showQueue) return '';
   const start = playerState.currentIndex + 1;
   const upcoming = engine.getQueue().slice(start);
+  const editing = editingQueue && upcoming.length > 1;
   const current = playerState.currentTrack;
   return `
     <div class="overlay" id="queue-overlay">
       <div class="sheet" role="dialog" aria-label="Очередь">
         <div class="sheet-head">
           <h2>Очередь</h2>
-          <button id="queue-close">Готово</button>
+          <button id="queue-close">Закрыть</button>
         </div>
         ${current ? `<div class="track-row playing">${queueTrackInfo(current)}${icon('note')}</div>` : ''}
         ${upcoming.length ? `
-          <div class="queue-caption">Далее · ${upcoming.length}</div>
+          <div class="queue-caption">
+            <span>Далее · ${upcoming.length}</span>
+            ${upcoming.length > 1 ? `<button class="sm" id="queue-order" aria-pressed="${editing}">
+              ${icon(editing ? 'check' : 'sort')} ${editing ? 'Готово' : 'Изменить порядок'}</button>` : ''}
+          </div>
           ${queueList.render(upcoming.length, (i) => {
             const track = upcoming[i];
             return `
               <div class="track-row">
-                <button class="queue-track" data-queue-play="${start + i}">
+                ${editing ? `<div class="queue-track">${queueTrackInfo(track)}</div>
+                  <button class="queue-step" data-queue-up="${start + i}" aria-label="Выше · ${esc(track.title)}" ${i ? '' : 'disabled'}>${icon('back')}</button>
+                  <button class="queue-step" data-queue-down="${start + i}" aria-label="Ниже · ${esc(track.title)}" ${i + 1 < upcoming.length ? '' : 'disabled'}>${icon('back')}</button>`
+                : `<button class="queue-track" data-queue-play="${start + i}">
                   ${queueTrackInfo(track)}
                   ${icon('play')}
                 </button>
                 <button class="queue-remove" data-queue-remove="${start + i}" aria-label="Убрать из очереди: ${esc(track.title)}">
                   ${icon('remove')}
-                </button>
+                </button>`}
               </div>`;
           })}` : '<div class="queue-caption">В очереди больше нет треков</div>'}
       </div>
@@ -1709,7 +1660,7 @@ function updateLabel(): string {
 function syncUpdateButton(): void {
   const button = document.querySelector<HTMLButtonElement>('#btn-update-app');
   if (!button) return;
-  button.disabled = updatingApp || backupBusy || importingFiles || downloadProgressMap.size > 0;
+  button.disabled = updatingApp || backupBusy || importingFiles || transfers.active.size > 0;
   button.innerHTML = updateLabel();
 }
 
@@ -1719,7 +1670,7 @@ function canUpdate(): boolean {
     showToast('Поставьте музыку на паузу перед обновлением');
     return false;
   }
-  if (backupBusy || importingFiles || downloadProgressMap.size || backupParts.length || savingCollections.size) {
+  if (backupBusy || importingFiles || transfers.active.size || backupParts.length || savingCollections.size) {
     showToast('Завершите загрузки, импорт или экспорт перед обновлением');
     return false;
   }
@@ -1761,7 +1712,7 @@ function formatLog(): string {
 
 function renderSettingsModal(): string {
   if (!showSettings) return '';
-  const busy = backupBusy || updatingApp || importingFiles || downloadProgressMap.size > 0;
+  const busy = backupBusy || updatingApp || importingFiles || transfers.active.size > 0;
   const logText = formatLog();
 
   return `
@@ -1863,6 +1814,8 @@ function render(): void {
         <button class="icon-btn" id="btn-settings" title="Настройки" aria-label="Настройки">${icon('settings')}</button>
       </div>
     </header>
+    <div id="connection" role="status"></div>
+    ${activeTab === 'downloaded' && !selectedGroup ? `<div id="download-activity">${transfers.render()}</div>` : ''}
     <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac,.zip,application/zip" />
 
     ${activeTab === 'search' ? renderSearchTab() : activeTab === 'playlists' ? renderPlaylistsTab() : renderLibraryTab()}
@@ -1878,7 +1831,7 @@ function render(): void {
         ${icon('search')}<span>Поиск</span>
       </button>
       <button class="tab-btn ${activeTab === 'downloaded' ? 'active' : ''}" data-tab="downloaded" title="Скачанные · повторное нажатие вверху открывает фильтр">
-        ${icon('download')}<span>Скачанные</span>
+        ${icon('download')}<span>Скачанные</span>${transfers.badge()}
       </button>
     </nav>
 
@@ -1896,6 +1849,10 @@ function render(): void {
   });
   const toast = root.querySelector('.toast');
   if (toast && toast.textContent !== previousToast) toast.classList.add('opening');
+  const count = root.querySelector('.library-toolbar .library-count');
+  if (count) root.querySelector('.topbar h1')?.append(count.cloneNode(true));
+  root.querySelector('.tab-btn.active')?.setAttribute('aria-current', 'page');
+  syncConnection();
   const queueSheet = root.querySelector('#queue-overlay .sheet');
   const settingsSheet = root.querySelector('#set-overlay .sheet');
   if (settingsSheet) settingsSheet.scrollTop = settingsScroll;
@@ -2024,6 +1981,7 @@ function bindTrackMenu(trigger?: HTMLElement): void {
 }
 
 function openQueue(): void {
+  editingQueue = false;
   trackMenuId = null;
   removeOverlay('track-menu-overlay');
   showQueue = true;
@@ -2052,8 +2010,29 @@ function bindQueueSheet(): void {
   queueList.mount(observeCovers, unobserveCovers);
   overlay.addEventListener('click', (event) => {
     if (!(event.target instanceof Element)) return;
-    const button = event.target.closest<HTMLElement>('#queue-close, [data-queue-play], [data-queue-remove]');
+    const button = event.target.closest<HTMLButtonElement>('button');
     if (!button && event.target !== overlay) return;
+    if (button?.id === 'queue-order') {
+      editingQueue = !editingQueue;
+      refreshQueueSheet();
+      document.getElementById('queue-order')?.focus({ preventScroll: true });
+      return;
+    }
+    if (button?.classList.contains('queue-step')) {
+      const up = button.dataset.queueUp !== undefined;
+      const from = Number(button.dataset.queueUp ?? button.dataset.queueDown);
+      const to = from + (up ? -1 : 1);
+      if (engine.moveUpcoming(from, to)) {
+        refreshQueueSheet();
+        requestAnimationFrame(() => {
+          const target = document.querySelector<HTMLButtonElement>(`[data-queue-${up ? 'up' : 'down'}="${to}"]`);
+          const focus = target?.disabled ? target.parentElement?.querySelector<HTMLButtonElement>('button:enabled') : target;
+          focus?.focus({ preventScroll: true });
+          focus?.scrollIntoView({ block: 'nearest' });
+        });
+      }
+      return;
+    }
     if (button?.dataset.queueRemove !== undefined) {
       engine.removeFromQueue(Number(button.dataset.queueRemove));
       return;
@@ -2131,18 +2110,23 @@ function bindDomEvents(): void {
     collection = null;
     activeTab = 'search';
     selectedPlaylistId = null;
+    selectedGroup = null;
     render();
     const input = document.getElementById('search-input') as HTMLInputElement | null;
     if (input) input.focus();
   };
 
   document.getElementById('btn-top-search')?.addEventListener('click', openSearchWithFocus);
-  document.getElementById('btn-home-open-search')?.addEventListener('click', openSearchWithFocus);
+  document.getElementById('btn-home-open-search')?.addEventListener('click', () => {
+    if (navigator.onLine !== false) return openSearchWithFocus();
+    if (!filterOpen) document.getElementById('lib-filter-toggle')?.click();
+    else document.getElementById('lib-filter')?.focus();
+  });
 
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextTab = btn.dataset.tab as TabId;
-      if (nextTab === activeTab && !selectedArtist && !selectedPlaylistId && !collection) {
+      if (nextTab === activeTab && !selectedGroup && !selectedPlaylistId && !collection) {
         if (window.scrollY > 4) window.scrollTo(0, 0);
         else if (activeTab === 'search') document.getElementById('search-input')?.focus();
         else if (activeTab === 'library' || activeTab === 'downloaded') {
@@ -2162,7 +2146,7 @@ function bindDomEvents(): void {
         libraryView = 'tracks';
       }
       selectedPlaylistId = null;
-      selectedArtist = null;
+      selectedGroup = null;
       render();
       window.scrollTo(0, 0);
     });
@@ -2171,13 +2155,14 @@ function bindDomEvents(): void {
   // Library events
   document.querySelectorAll<HTMLButtonElement>('[data-library-view]').forEach((button) => {
     button.addEventListener('click', () => {
-      libraryView = button.dataset.libraryView === 'artists' ? 'artists' : 'tracks';
+      libraryView = button.dataset.libraryView as LibraryView;
       render();
     });
   });
   document.getElementById('btn-artist-back')?.addEventListener('click', () => {
-    selectedArtist = null;
+    selectedGroup = null;
     render();
+    window.scrollTo(0, groupScroll);
   });
 
   document.getElementById('btn-play-all')?.addEventListener('click', () => {
@@ -2226,6 +2211,21 @@ function bindDomEvents(): void {
   });
 
   // Playlists events
+  const playlistSearch = document.querySelector<HTMLInputElement>('#pl-filter');
+  playlistSearch?.addEventListener('input', () => {
+    playlistFilter = playlistSearch.value;
+    updatePlaylistResults();
+  });
+  document.getElementById('pl-results')?.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest('[data-clear-playlist]') && playlistSearch) {
+      playlistFilter = playlistSearch.value = '';
+      updatePlaylistResults();
+      playlistSearch.focus();
+    } else if (event.target.closest('[data-go-library]')) {
+      document.querySelector<HTMLButtonElement>('[data-tab=library]')?.click();
+    }
+  });
   const renameForm = document.querySelector<HTMLFormElement>('#pl-rename-form');
   const renameInput = document.querySelector<HTMLInputElement>('#pl-rename-input');
   if (renameForm && renameInput) {
@@ -2252,19 +2252,31 @@ function bindDomEvents(): void {
     });
   }
 
-  document.getElementById('btn-create-pl')?.addEventListener('click', async () => {
+  document.getElementById('pl-create')?.addEventListener('submit', async event => {
+    event.preventDefault();
     const input = document.getElementById('new-pl-name') as HTMLInputElement | null;
     const name = input?.value.trim();
-    if (!name) return;
-    await storage.createPlaylist(name);
-    if (input?.value.trim() === name) input.value = '';
-    await refreshLibrary();
+    if (!name) return input?.focus();
+    const create = document.querySelector<HTMLButtonElement>('#btn-create-pl')!;
+    if (create.disabled) return;
+    create.disabled = true;
+    try {
+      await storage.createPlaylist(name);
+      if (input?.value.trim() === name) input.value = '';
+      await refreshLibrary();
+    } catch (error) {
+      showToast(storageError(error), 'err');
+    } finally {
+      create.disabled = false;
+    }
   });
 
   document.querySelectorAll<HTMLElement>('[data-select-pl]').forEach((el) => {
     el.addEventListener('click', () => {
+      playlistFilter = '';
       selectedPlaylistId = el.dataset.selectPl || null;
       render();
+      window.scrollTo(0, 0);
     });
   });
 
@@ -2392,6 +2404,7 @@ function bindDomEvents(): void {
     cancelSearch();
     searchError = null;
     searchResults = [];
+    transfers.failed.clear();
     sourceConfig = { relayUrl: relay, relayToken: forget ? '' : token || (changed ? '' : sourceConfig.relayToken), imusicOrigin: origin };
     if (!saveConfig(sourceConfig)) showToast('Настройки действуют только до перезагрузки', 'err');
     if (changed || forget) {
@@ -2463,9 +2476,23 @@ function flushPlayback(): void {
   if (authPhase === 'open') persistence.save(engine.getState(), playingDownloads, true);
 }
 
+function syncConnection(): void {
+  const notice = document.getElementById('connection');
+  if (notice) notice.innerHTML = connectionNotice(activeTab === 'downloaded');
+  const search = document.querySelector<HTMLButtonElement>('#btn-home-open-search');
+  if (search) {
+    const offline = navigator.onLine === false;
+    search.hidden = offline && !document.getElementById('lib-filter');
+    search.querySelector('span')!.textContent = offline ? 'Найти в моих треках' : 'Найти музыку...';
+  }
+}
+
+window.addEventListener('online', syncConnection);
+window.addEventListener('offline', syncConnection);
 window.addEventListener('pagehide', flushPlayback);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) flushPlayback();
+  else syncConnection();
 });
 
 engine.subscribe((state) => {
@@ -2564,7 +2591,7 @@ function lockApp(): void {
   searchQuery = '';
   searchResults = [];
   searchError = null;
-  for (const controller of downloads.values()) controller.abort();
+  transfers.cancelAll();
   backupParts = [];
   sharedParts.clear();
   backupIssues = [];
@@ -2574,7 +2601,7 @@ function lockApp(): void {
   trackMenuId = null;
   editingTrack = null;
   playlistModalTrackId = null;
-  selectedArtist = null;
+  selectedGroup = null;
   selectedPlaylistId = null;
   lyricsTrackId = null;
   syncLyrics = null;
@@ -2692,6 +2719,30 @@ app?.addEventListener('keydown', (event) => {
 
 app?.addEventListener('click', (event) => {
   if (!(event.target instanceof Element) || authPhase !== 'open') return;
+  const target = event.target.closest<HTMLButtonElement>('button');
+  if (target?.hasAttribute('data-go-downloads')) {
+    document.querySelector<HTMLButtonElement>('[data-tab=downloaded]')?.click();
+    return;
+  }
+  if (target?.hasAttribute('data-change-query')) {
+    const input = document.querySelector<HTMLInputElement>('#search-input');
+    input?.focus();
+    input?.select();
+    return;
+  }
+  if (target?.closest('#download-activity')) {
+    const { cancelDownload, retryDownload, dismissDownload } = target.dataset;
+    if (cancelDownload) transfers.active.get(cancelDownload)?.controller?.abort();
+    if (dismissDownload) {
+      transfers.failed.delete(dismissDownload);
+      transfers.sync();
+    }
+    if (retryDownload) {
+      const failed = transfers.failed.get(retryDownload);
+      if (failed) void handleDownloadCandidate(failed.track);
+    }
+    return;
+  }
   const action = event.target.closest<HTMLElement>(
     '[data-track-menu], [data-play-lib], [data-play-pl-idx], [data-artist], [data-dl-id], [data-open-pl], ' +
     '[data-reset-filter], [data-empty-action], [data-play-local-id], [data-preview-id], [data-save-id], [data-search-retry]'
@@ -2725,7 +2776,8 @@ app?.addEventListener('click', (event) => {
     const pl = playlists.find((p) => p.id === selectedPlaylistId);
     if (pl) playList(getPlaylistTracks(pl), Number(data.playPlIdx));
   } else if (data.artist !== undefined) {
-    selectedArtist = data.artist;
+    groupScroll = window.scrollY;
+    selectedGroup = data.artist;
     render();
     window.scrollTo(0, 0);
   } else if (data.dlId) {

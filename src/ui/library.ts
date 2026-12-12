@@ -4,6 +4,7 @@ import { icon } from './icons';
 
 export const sortOptions = { recent: 'Недавние', title: 'По названию (А–Я)', artist: 'По исполнителю (А–Я)' };
 export type LibrarySort = keyof typeof sortOptions;
+export type LibraryView = 'tracks' | 'artists' | 'albums';
 const collator = new Intl.Collator('ru', { sensitivity: 'base', numeric: true });
 
 export function artistName(track: LocalTrack): string {
@@ -14,27 +15,54 @@ export function artistKey(track: LocalTrack): string {
   return artistName(track).normalize('NFC').toLocaleLowerCase('ru');
 }
 
-export function selectTracks(scope: LocalTrack[], artist: string | null, filter: string, sort: LibrarySort): LocalTrack[] {
-  const q = filter.trim().toLowerCase();
-  const visible = scope.filter((track) => artist !== null
-    ? artistKey(track) === artist
-    : !q || track.title.toLowerCase().includes(q) || track.artist.toLowerCase().includes(q));
+function normalize(value: string): string {
+  return value.trim().normalize('NFC').toLocaleLowerCase('ru').replace(/ё/g, 'е');
+}
+
+export function albumName(track: LocalTrack): string {
+  return track.album?.trim() || 'Без альбома';
+}
+
+export function groupKey(track: LocalTrack, view: LibraryView): string {
+  return view === 'albums' ? JSON.stringify([artistKey(track), normalize(track.album || '')]) : artistKey(track);
+}
+
+export function filterTracks(scope: LocalTrack[], filter: string): LocalTrack[] {
+  const query = normalize(filter).replace(/\s+/g, ' ');
+  if (!query) return scope.slice();
+  const words = query.split(' ');
+  return scope.filter(track => {
+    const text = normalize([track.title, artistName(track), albumName(track)].join(' '));
+    if (text.includes(query)) return true;
+    // A multi-word query may span fields. "Song 12" must not match "Song 312".
+    const tokens = text.split(/\s+/);
+    return words.length > 1 && words.every(word => tokens.some(token => token.startsWith(word)));
+  });
+}
+
+export function selectTracks(scope: LocalTrack[], group: string | null, filter: string, sort: LibrarySort, view: LibraryView = 'artists'): LocalTrack[] {
+  const visible = group === null ? filterTracks(scope, filter) : scope.filter(track => groupKey(track, view) === group);
   return visible.sort((a, b) => sort === 'recent'
     ? b.addedAt - a.addedAt
     : collator.compare(a[sort], b[sort]) || collator.compare(a.title, b.title));
 }
 
-export function groupArtists(visible: LocalTrack[], scope: LocalTrack[]) {
-  const matchingKeys = new Set(visible.map(artistKey));
+export function groupLibrary(visible: LocalTrack[], scope: LocalTrack[], view: LibraryView) {
+  const matchingKeys = new Set(visible.map(track => groupKey(track, view)));
   const groups = new Map<string, { first: LocalTrack; count: number }>();
   for (const track of scope) {
-    const key = artistKey(track);
+    const key = groupKey(track, view);
     if (!matchingKeys.has(key)) continue;
     const group = groups.get(key);
-    if (group) group.count++;
+    if (group) {
+      group.count++;
+      if (!group.first.coverOpfsPath && !group.first.remoteCoverUrl && (track.coverOpfsPath || track.remoteCoverUrl)) group.first = track;
+    }
     else groups.set(key, { first: track, count: 1 });
   }
-  return [...groups.entries()].sort(([, a], [, b]) => collator.compare(artistName(a.first), artistName(b.first)));
+  return [...groups.entries()].sort(([, a], [, b]) =>
+    (view === 'albums' && collator.compare(albumName(a.first), albumName(b.first))) ||
+    collator.compare(artistName(a.first), artistName(b.first)));
 }
 
 export function trackCount(count: number): string {

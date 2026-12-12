@@ -310,3 +310,32 @@ test('pausing while OPFS opens the preview keeps a paused local file', async () 
   assert.equal(preview.position,12);
   preview.stop();
 });
+
+test('moving upcoming songs preserves the playing occurrence, time and restored order', async () => {
+  memoryStorage();
+  const {engine,audio} = setup();
+  const store = new PlaybackPersistence(engine);
+  store.restore([]);
+  const a = track('a'), b = track('b'), c = track('c');
+  await engine.playTracks([b,a,b,c,a],1);
+  audio.currentTime = 28;
+  const starts = audio.starts;
+  for (const [from,to] of [[1,3],[2,1],[0,2],[3,5],[2.1,3],[2,2]]) assert.equal(engine.moveUpcoming(from,to),false);
+  assert.ok(engine.moveUpcoming(4,2));
+  assert.deepEqual(engine.getQueue().map(t=>t.id),['b','a','a','b','c']);
+  assert.equal(engine.getState().currentIndex,1);
+  assert.equal(audio.currentTime,28);
+  assert.equal(audio.starts,starts);
+  engine.setShuffle(true);
+  const before = engine.queueSnapshot(false);
+  assert.ok(engine.moveUpcoming(1,2));
+  const after = engine.queueSnapshot(false);
+  assert.deepEqual(after.ids,before.ids);
+  assert.equal(after.order[2],before.order[1]);
+  store.save(engine.getState(),false);
+  const next = setup();
+  new PlaybackPersistence(next.engine).restore([a,b,c]);
+  assert.deepEqual(next.engine.queueSnapshot(false),after);
+  next.engine.setShuffle(false);
+  assert.deepEqual(next.engine.getQueue().map(t=>t.id),before.ids);
+});
