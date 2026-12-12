@@ -442,6 +442,13 @@ input[type='file'] { display: none; }
 }
 
 /* Library and playlists */
+#library-results { display: contents; }
+.empty-state > button { display: flex; margin: 16px auto 0; color: var(--accent); }
+#search-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#search-error > button { flex-shrink: 0; color: var(--text); }
+.track-meta[role="button"] { cursor: pointer; }
+.track-meta[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 .track-list {
   gap: 6px;
   min-width: 0;
@@ -643,7 +650,7 @@ input[type='file'] { display: none; }
 
 .track-menu button + button { border-top: 1px solid var(--line); }
 .track-menu .icon, .queue-track > .icon, #queue-overlay .playing > .icon { color: var(--accent); }
-#track-menu-close { width: 44px; }
+#track-menu-close, #np-close, #queue-close, #set-close, #pl-modal-close, #edit-cancel { min-width: 44px; }
 #track-editor label {
   display: grid;
   gap: 5px;
@@ -1025,6 +1032,7 @@ body:has(.overlay) { overflow: hidden; }
 }
 
 input[type='range'] {
+  touch-action: none;
   flex: 1;
   min-width: 0;
   height: 44px;

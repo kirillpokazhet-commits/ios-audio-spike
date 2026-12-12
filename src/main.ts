@@ -1,5 +1,11 @@
 import imusicCatalog from '../relay/collections.json';
 import './styles.css';
+import { captureFormState } from './ui/formState';
+import { bindSwipe } from './ui/swipe';
+import { ProgressiveList } from './ui/progressiveList';
+import { sortOptions, type LibrarySort, artistKey, artistName, trackCount, groupArtists, selectTracks, trackRow } from './ui/library';
+import { icon } from './ui/icons';
+import { esc, formatBytes, formatTime } from './ui/format';
 import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
 import { clearOfflineArtwork } from './adapters/pwa/artworkGenerator';
@@ -12,6 +18,7 @@ import { YouTubeProvider } from './core/sources/YouTubeProvider';
 import { MuzonovProvider } from './core/sources/MuzonovProvider';
 import { AudiusProvider } from './core/sources/AudiusProvider';
 import { InternetArchiveProvider } from './core/sources/InternetArchiveProvider';
+import { searchSources } from './core/sources/search';
 import { deduplicateCandidates } from './core/sources/dedupe';
 import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvider';
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
@@ -78,6 +85,7 @@ let selectedProviderId = 'all';
 let tracks: LocalTrack[] = [];
 let playlists: Playlist[] = [];
 let tracksById = new Map<string, LocalTrack>();
+let tracksBySource = new Map<string, LocalTrack>();
 const coverColors = new Map<string, string>();
 let quota: StorageQuotaInfo = { usageBytes: 0, quotaBytes: 0, persisted: false, opfsSupported: false };
 let playerState: PlayerStateSnapshot = engine.getState();
@@ -88,9 +96,6 @@ let libraryView: 'tracks' | 'artists' = 'tracks';
 let selectedArtist: string | null = null;
 let filterOpen = false;
 const SORT_KEY = 'gem_music_library_sort_v1';
-const sortOptions = { recent: 'Недавние', title: 'По названию (А–Я)', artist: 'По исполнителю (А–Я)' };
-type LibrarySort = keyof typeof sortOptions;
-const collator = new Intl.Collator('ru', { sensitivity: 'base', numeric: true });
 let librarySort: LibrarySort = 'recent';
 try {
   const saved = localStorage.getItem(SORT_KEY);
@@ -335,27 +340,6 @@ function saveConfig(cfg: SourceConfig): boolean {
 
 let sourceConfig: SourceConfig = loadConfig();
 
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '0:00';
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
-  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
-  return `${(bytes / 1024).toFixed(0)} KB`;
-}
-
-function esc(str: string): string {
-  return str
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
-
 function guessMimeType(file: Pick<File, 'name' | 'type'>): string {
   if (file.type && file.type !== 'application/octet-stream') return file.type;
   const lower = file.name.toLowerCase();
@@ -381,6 +365,10 @@ async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
   const previous = tracksById;
   tracks = await storage.listTracks();
   tracksById = new Map(tracks.map((t) => [t.id, t]));
+  tracksBySource = new Map();
+  for (const track of tracks) {
+    if (track.sourceTrackId && !tracksBySource.has(track.sourceTrackId)) tracksBySource.set(track.sourceTrackId, track);
+  }
   playlists = await storage.listPlaylists();
   quota = await storage.getQuotaInfo();
 
@@ -611,74 +599,52 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
   }
 }
 
-async function searchProviderWithTimeout(
-  provider: ISourceProvider,
-  query: string,
-  timeoutMs = 6000
-): Promise<ExternalTrackCandidate[]> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    return await provider.search(query, sourceConfig, ctrl.signal);
-  } finally {
-    clearTimeout(timer);
-  }
+let activeSearch: AbortController | undefined;
+
+function cancelSearch(): void {
+  activeSearch?.abort();
+  activeSearch = undefined;
+  isSearching = false;
+}
+
+function syncSearchResults(): void {
+  const results = document.getElementById('search-results');
+  const submit = document.querySelector<HTMLButtonElement>('#search-form button');
+  if (!results || !submit) return;
+  submit.disabled = isSearching;
+  submit.setAttribute('aria-label', isSearching ? 'Поиск' : 'Найти');
+  submit.innerHTML = isSearching ? icon('loading') : 'Найти';
+  const browse = document.getElementById('browse');
+  if (browse) browse.hidden = isSearching || !!searchQuery.trim();
+  results.setAttribute('aria-busy', String(isSearching));
+  results.innerHTML = renderSearchResults();
+  if (searchResults.length) syncPlaybackDom();
 }
 
 async function handleSearch(): Promise<void> {
-  const q = searchQuery.trim();
-  if (!q || isSearching) return;
-
+  const query = searchQuery.trim();
+  if (!query || isSearching) return;
+  const request = new AbortController();
+  activeSearch = request;
   isSearching = true;
+  searchResults = [];
   searchError = null;
-  render();
-
+  syncSearchResults();
   try {
-    if (selectedProviderId === 'all') {
-      const hasRelay = Boolean(sourceConfig.relayUrl.trim());
-      const activeProviders = hasRelay
-        ? providers.filter((p) => p.id === 'imusic' || p.id === 'youtube' || p.id === 'audius')
-        : providers.filter((p) => !p.requiresRelay);
-
-      diagLog.log('SEARCH', `Единый поиск "${q}" по ${activeProviders.map((p) => p.id).join(', ')}`);
-      const settled = await Promise.allSettled(
-        activeProviders.map((p) => searchProviderWithTimeout(p, q, p.id === 'youtube' ? 10000 : 5000))
-      );
-
-      const merged: ExternalTrackCandidate[] = [];
-      const errors: string[] = [];
-      for (const res of settled) {
-        if (res.status === 'fulfilled') {
-          merged.push(...res.value);
-        } else {
-          errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
-        }
-      }
-
-      searchResults = deduplicateCandidates(merged);
-      if (searchResults.length === 0) {
-        searchError = errors[0] || 'Ничего не найдено. Попробуйте изменить запрос.';
-      }
-    } else {
-      const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
-      diagLog.log('SEARCH', `Поиск "${q}" через ${provider.name}`);
-      const raw = await provider.search(q, sourceConfig);
-      searchResults = deduplicateCandidates(raw);
-      if (searchResults.length === 0) {
-        searchError = 'Ничего не найдено. Попробуйте изменить запрос.';
-      }
-    }
-  } catch (err) {
-    searchResults = [];
-    searchError = storageError(err);
-    diagLog.log('ERROR', `Поиск ошибка: ${searchError}`);
+    const items = await searchSources(providers, selectedProviderId, query, sourceConfig, request.signal);
+    if (request !== activeSearch) return;
+    searchResults = items;
+    if (!items.length) searchError = 'Ничего не найдено. Попробуйте изменить запрос.';
+  } catch (error) {
+    if (request !== activeSearch) return;
+    searchError = navigator.onLine === false ? 'Нет сети. Скачанные треки доступны без интернета.' : storageError(error);
+    diagLog.log('ERROR', 'Ошибка поиска — ' + searchError);
   } finally {
-    if (!searchQuery.trim()) {
-      searchResults = [];
-      searchError = null;
+    if (request === activeSearch) {
+      activeSearch = undefined;
+      isSearching = false;
+      syncSearchResults();
     }
-    isSearching = false;
-    render();
   }
 }
 
@@ -745,59 +711,11 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
 }
 
 function findLocalBySourceId(sourceTrackId: string): LocalTrack | undefined {
-  return tracks.find((t) => t.sourceTrackId === sourceTrackId);
+  return tracksBySource.get(sourceTrackId);
 }
 
 function getPlaylistTracks(pl: Playlist): LocalTrack[] {
-  const map = new Map(tracks.map((t) => [t.id, t]));
-  return pl.trackIds.map((id) => map.get(id)).filter((t): t is LocalTrack => Boolean(t));
-}
-
-const icons = {
-  lock: '<rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
-  lyrics: '<path d="M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H9l-5 3v-3a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3Z"/><path d="M7 8h10M7 13h7"/>',
-  spark: '<path d="M10 3Q10 12 2 13Q10 14 10 22Q11 14 19 13Q11 12 10 3ZM19 2v6m-3-3h6"/>',
-  chart: '<path d="M4 20v-6m5 6V9m5 11V3m5 17V7" stroke-width="3"/>',
-  mic: '<rect x="8" y="2" width="8" height="13" rx="4"/><path d="M4 11a8 8 0 0 0 16 0M12 19v3"/>',
-  bolt: '<path d="M14 2 4 14h7l-1 8 10-13h-7Z" fill="currentColor"/>',
-  disc: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M5 12a7 7 0 0 1 7-7m7 7a7 7 0 0 1-7 7"/>',
-  wave: '<path d="M2 10v4m4-8v12m4-15v18m4-13v8m4-11v14m4-9v4"/>',
-  filter: '<path d="M3 6h18M6 12h12m-9 6h6"/>',
-  more: '<g fill="currentColor" stroke="none"><circle cx="4" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="20" cy="12" r="1.9"/></g>',
-  queue: '<path d="M3 5h18M3 12h8M3 19h8"/><path d="m15 10 6 5-6 5Z" fill="currentColor"/>',
-  playNext: '<path d="M3 12h18M3 18h18M3 3l6 3-6 3Z M13 6h8"/>',
-  queueEnd: '<path d="M3 5h18M3 11h18M3 18h8m6.5-3.5v7M14 18h7"/>',
-  sort: '<path d="M3 5h12M3 11h8M3 17h5m10-8v12m-4-4 4 4 4-4"/>',
-  edit: '<path d="m4 15 12-12a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1Zm10-10 5 5"/>',
-  remove: '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
-  refresh: '<path d="M20 10a8.5 8.5 0 1 0-.6 6M20 4v6h-6"/>',
-  note: '<path fill="currentColor" stroke="none" d="M20 2.9c0-.9-.6-1.3-1.5-1.1L7.7 4c-.8.2-1.2.6-1.2 1.5v10.1l-2.7.6C.1 17 .6 22.4 5 21.7c2.4-.4 3.2-1.8 3.2-4.1V9l10.1-2.1v6.6l-2.7.6c-3.8.9-3.1 6.3 1.2 5.5 2.4-.4 3.2-1.8 3.2-4.1Z"/>',
-  folder: '<path d="M2 7V5.8C2 4.8 2.8 4 3.8 4H9l2.5 2.5h8.7c1 0 1.8.8 1.8 1.8v9.9c0 1-.8 1.8-1.8 1.8H3.8c-1 0-1.8-.8-1.8-1.8ZM2 9.5h20"/>',
-  search: '<circle cx="10.3" cy="10.3" r="7.6"/><path d="m16 16 5.5 5.5"/>',
-  settings: '<path d="m9.9 2-.6 2.4-1.6.7-2.2-1.2-2.6 3 1.3 2.2-.6 1.5-2 .7v3.1l2.4.7.7 1.5-1 2 2.8 2.4 2.2-1.3 1.4.5.7 2h3.1l.7-2.3 1.6-.7 2 1.1 2.6-2.8-1.2-2.1.6-1.6 2.2-.7V9.8L20 9.1l-.7-1.5 1-2-2.8-2.3-2.2 1.3-1.5-.5-.7-2.1Z"/><circle cx="12" cy="12" r="3.5"/>',
-  play: '<path fill="currentColor" stroke="none" d="M5 4.4c0-1.8 1.4-2.5 2.9-1.6l12.4 7.6c1.3.8 1.3 2.4 0 3.2L7.9 21.2C6.4 22.1 5 21.4 5 19.6Z"/>',
-  pause: '<g fill="currentColor" stroke="none"><rect x="4.5" y="3" width="5.5" height="18" rx="1.4"/><rect x="14" y="3" width="5.5" height="18" rx="1.4"/></g>',
-  stop: '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/>',
-  next: '<path fill="currentColor" stroke="none" d="M1 5.8Q1 4 2.7 5l8.1 5.5V5.8q0-1.8 1.7-.8l10 6.1q1.4.9 0 1.8l-10 6.1q-1.7 1-1.7-.8v-4.7L2.7 19Q1 20 1 18.2Z"/>',
-  shuffle: '<path d="M2 6h2.5c7.5 0 7.5 12 15 12H22m-3-3 3 3-3 3M2 18h2.5c2.5 0 4-1.3 5.5-3.3m4-5.4C15.5 7.3 17 6 19.5 6H22m-3-3 3 3-3 3"/>',
-  repeat: '<path d="M3 11v-1a5 5 0 0 1 5-5h12m-3-3 3 3-3 3m4 5v1a5 5 0 0 1-5 5H4m3 3-3-3 3-3"/>',
-  download: '<path d="M12 2v13m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>',
-  share: '<path d="M12 15V2M8 6l4-4 4 4M7 9H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2h-2"/>',
-  plus: '<path d="M12 4v16M4 12h16"/>',
-  addPlaylist: '<path d="M3 5h15M3 11h9M3 17h6m8-5v9m-4.5-4.5h9"/>',
-  close: '<path d="m5 5 14 14M5 19 19 5"/>',
-  trash: '<path d="M3 6h18M9 5V3h6v2M5 6l1 14q.1 1.5 1.8 1.5h8.4q1.7 0 1.8-1.5l1-14M10 10v7m4-7v7"/>',
-  back: '<path d="m15.5 4-8 8 8 8"/>',
-  heart: '<path fill="currentColor" d="M12 21C9 18.5 2 14 2 8.6 2 3 8.5 1 12 6c3.5-5 10-3 10 2.6C22 14 15 18.5 12 21Z"/>',
-  globe: '<circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/>',
-  loading: '<path d="M21 12a9 9 0 1 1-9-9"/>',
-  check: '<path d="m3.5 12 5.5 5.5L20.5 6"/>',
-  archive: '<rect x="2" y="3" width="20" height="5" rx="1.3"/><path d="M4 8v11q0 2 2 2h12q2 0 2-2V8m-11 4h6"/>',
-  document: '<path d="M14 2H6q-2 0-2 2v16q0 2 2 2h12q2 0 2-2V8Zm0 0v6h6M8 13h8m-8 4h6"/>',
-};
-
-function icon(name: keyof typeof icons): string {
-  return `<svg class="icon icon-${name}" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
+  return pl.trackIds.map((id) => tracksById.get(id)).filter((t): t is LocalTrack => Boolean(t));
 }
 
 function trackCoverUrl(track: LocalTrack): string | undefined {
@@ -836,7 +754,7 @@ const coverObserver = typeof IntersectionObserver === 'undefined' ? null :
 function observeCovers(root: ParentNode): void {
   root.querySelectorAll<HTMLImageElement>('img[data-local-cover]').forEach((image) => {
     if (coverObserver) coverObserver.observe(image);
-    else loadListCover(image);
+    else queueMicrotask(() => loadListCover(image));
   });
 }
 
@@ -870,52 +788,75 @@ function libraryScope(): LocalTrack[] {
 }
 
 function getLibraryTracks(scope = libraryScope()): LocalTrack[] {
-  const q = libraryFilter.trim().toLowerCase();
-  const visible = scope.filter((track) => selectedArtist !== null
-    ? artistKey(track) === selectedArtist
-    : !q || track.title.toLowerCase().includes(q) || track.artist.toLowerCase().includes(q));
-  const sort = librarySort;
-  return visible.sort((a, b) => sort === 'recent'
-    ? b.addedAt - a.addedAt
-    : collator.compare(a[sort], b[sort]) || collator.compare(a.title, b.title));
+  return selectTracks(scope, selectedArtist, libraryFilter, librarySort);
 }
 
-function trackCount(count: number): string {
-  const last = count % 10;
-  const suffix = count % 100 >= 11 && count % 100 <= 14 ? 'ов' : last === 1 ? '' : last >= 2 && last <= 4 ? 'а' : 'ов';
-  return `${count} трек${suffix}`;
+const list = new ProgressiveList();
+
+function renderTracks(items: LocalTrack[], key: string, playlist = false): string {
+  return list.render(key, items.length, (i) => {
+    const track = items[i];
+    return trackRow(track, i, playlist, renderCover(track), downloadStatus(track));
+  });
 }
 
-function artistName(track: LocalTrack): string {
-  return track.artist.trim() || 'Неизвестный исполнитель';
-}
-
-function artistKey(track: LocalTrack): string {
-  return artistName(track).normalize('NFC').toLocaleLowerCase('ru');
-}
-
-function renderArtistCards(visible: LocalTrack[], scope: LocalTrack[]): string {
-  const matchingKeys = new Set(visible.map(artistKey));
-  const groups = new Map<string, { first: LocalTrack; count: number }>();
-  for (const track of scope) {
-    const key = artistKey(track);
-    if (!matchingKeys.has(key)) continue;
-    const group = groups.get(key);
-    if (group) group.count++;
-    else groups.set(key, { first: track, count: 1 });
+function renderLibraryResults(visible: LocalTrack[], scope: LocalTrack[], artistCards: boolean): string {
+  const key = JSON.stringify([activeTab, libraryView, librarySort, selectedArtist, libraryFilter]);
+  if (!visible.length) {
+    if (scope.length) return `<div class="empty-state">По фильтру ничего не найдено.
+      <button type="button" data-reset-filter>Сбросить фильтр</button></div>`;
+    return `<div class="empty-state">
+      <div class="album-art" aria-hidden="true"><span>${icon('note')}</span></div>
+      ${activeTab === 'downloaded'
+        ? '<h2>Пока нет загрузок</h2>Нажмите «Скачать» у трека в медиатеке или поиске, чтобы слушать его без интернета.'
+        : '<h2>Медиатека пуста</h2>Найдите песню в поиске и нажмите «+» или импортируйте файл.'}
+      <button type="button" data-empty-action>${activeTab === 'downloaded' ? 'К медиатеке' : 'Импортировать файлы'}</button>
+    </div>`;
   }
-  const ordered = [...groups.entries()].sort(([, a], [, b]) => collator.compare(artistName(a.first), artistName(b.first)));
-  return `<div class="track-list">
-    ${ordered.map(([key, { first, count }]) => `
-      <button type="button" class="pl-card artist-card" data-artist="${esc(key)}">
-        <span class="cover">${renderCover(first)}</span>
-        <span class="track-meta">
-          <span class="track-title">${esc(artistName(first))}</span>
-          <span class="track-sub">${trackCount(count)}</span>
-        </span>
-        ${icon('back')}
-      </button>`).join('')}
-  </div>`;
+  if (!artistCards) return renderTracks(visible, key);
+  const groups = groupArtists(visible, scope);
+  return list.render(key, groups.length, (i) => {
+    const [artist, { first, count }] = groups[i];
+    return `<button type="button" class="pl-card artist-card" data-artist="${esc(artist)}">
+      <span class="cover">${renderCover(first)}</span>
+      <span class="track-meta">
+        <span class="track-title">${esc(artistName(first))}</span>
+        <span class="track-sub">${trackCount(count)}</span>
+      </span>
+      ${icon('back')}
+    </button>`;
+  });
+}
+
+function markPlaying(root: ParentNode): void {
+  const active = previewCandidate ? null : playerState.currentTrack?.id;
+  if (!active) return;
+  root.querySelectorAll(`[data-track-id="${CSS.escape(active)}"]`).forEach((row) => row.classList.add('playing'));
+}
+
+function mountList(): void {
+  list.mount((fragment) => {
+    markPlaying(fragment);
+    observeCovers(fragment);
+  });
+}
+
+function updateLibraryResults(): void {
+  const results = document.getElementById('library-results');
+  if (!results) return;
+  const scope = libraryScope();
+  const visible = getLibraryTracks(scope);
+  const count = document.querySelector('.library-count');
+  if (count) count.textContent = trackCount(visible.length);
+  document.querySelectorAll<HTMLButtonElement>('#btn-play-all, #btn-shuffle-all').forEach((button) => {
+    button.disabled = !visible.length;
+  });
+  list.disconnect();
+  results.querySelectorAll('img[data-local-cover]').forEach((image) => coverObserver?.unobserve(image));
+  results.innerHTML = renderLibraryResults(visible, scope, libraryView === 'artists' && !selectedArtist);
+  markPlaying(results);
+  observeCovers(results);
+  mountList();
 }
 
 function renderLibraryTab(): string {
@@ -964,38 +905,7 @@ function renderLibraryTab(): string {
           </div>
         </div>` : ''}
 
-      ${
-        visible.length === 0
-          ? `<div class="empty-state">
-              ${
-                scope.length === 0
-                  ? `<div class="album-art" aria-hidden="true"><span>${icon('note')}</span></div>
-                     ${activeTab === 'downloaded'
-                       ? '<h2>Пока нет загрузок</h2>Нажмите «Скачать» у трека в медиатеке или поиске, чтобы слушать его без интернета.'
-                       : '<h2>Медиатека пуста</h2>Найдите песню в поиске и нажмите «+» или импортируйте файл.'}`
-                  : 'По фильтру ничего не найдено.'
-              }
-            </div>`
-          : artistCards ? renderArtistCards(visible, scope) : `<div class="track-list">
-              ${visible
-                .map((t, idx) => {
-                  return `
-                    <div class="track-row" data-track-id="${esc(t.id)}">
-                      <div class="cover" data-play-lib="${idx}">${renderCover(t)}</div>
-                      <div class="track-meta" data-play-lib="${idx}">
-                        <div class="track-title">${esc(t.title)}</div>
-                        <div class="track-sub">${esc(t.artist)} · ${t.durationSec ? formatTime(t.durationSec) + ' · ' : ''}${isDownloaded(t) ? formatBytes(t.sizeBytes) : 'Онлайн'}</div>
-                      </div>
-                      <div class="track-actions">
-                        ${downloadStatus(t)}
-                        <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')}
-            </div>`
-      }
+      <div id="library-results">${renderLibraryResults(visible, scope, artistCards)}</div>
     </div>
   `;
 }
@@ -1029,25 +939,7 @@ function renderPlaylistsTab(): string {
         ${
           plTracks.length === 0
             ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>${icon('addPlaylist')} «Добавить в плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
-            : `<div class="track-list">
-                ${plTracks
-                  .map((t, idx) => {
-                    return `
-                      <div class="track-row" data-track-id="${esc(t.id)}">
-                        <div class="cover" data-play-pl-idx="${idx}">${renderCover(t)}</div>
-                        <div class="track-meta" data-play-pl-idx="${idx}">
-                          <div class="track-title">${esc(t.title)}</div>
-                          <div class="track-sub">${esc(t.artist)}</div>
-                        </div>
-                        <div class="track-actions">
-                          ${downloadStatus(t)}
-                          <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
-                        </div>
-                      </div>
-                    `;
-                  })
-                  .join('')}
-              </div>`
+            : renderTracks(plTracks, 'playlist:' + pl.id, true)
         }
       </div>
     `;
@@ -1092,7 +984,7 @@ const cards: CollectionCard[] = [
   { id: 'electronic', title: 'Electronic', source: 'audius', genre: 'Electronic' },
   { id: 'hiphop', title: 'Hip-Hop / Rap', source: 'audius', genre: 'Hip-Hop/Rap' },
 ];
-const cardIcons: Record<string, keyof typeof icons> = {
+const cardIcons: Record<string, Parameters<typeof icon>[0]> = {
   new: 'spark', top: 'chart', rap: 'mic', pop: 'heart', rock: 'bolt', dance: 'disc',
   week: 'globe', electronic: 'wave', hiphop: 'mic',
 };
@@ -1210,6 +1102,13 @@ function renderCandidates(items: ExternalTrackCandidate[]): string {
   `;
 }
 
+function renderSearchResults(): string {
+  if (searchError) return `<div class="banner err" id="search-error" role="status">
+    ${esc(searchError)} <button type="button" data-search-retry>Повторить</button>
+  </div>`;
+  return searchResults.length ? renderCandidates(searchResults) : '';
+}
+
 function renderSearchTab(): string {
   if (collection) return renderCollection(collection);
   const provider = selectedProviderId === 'all' ? null : providers.find((p) => p.id === selectedProviderId);
@@ -1241,10 +1140,8 @@ function renderSearchTab(): string {
         <button type="submit" class="primary" aria-label="${isSearching ? 'Поиск' : 'Найти'}" ${isSearching ? 'disabled' : ''}>${isSearching ? icon('loading') : 'Найти'}</button>
       </form>
 
-      ${searchError ? `<div id="search-error" class="banner err">${esc(searchError)}</div>` : ''}
-
       ${renderBrowse()}
-      <div id="search-results">${renderCandidates(searchResults)}</div>
+      <div id="search-results" aria-busy="${isSearching}">${renderSearchResults()}</div>
     </div>
   `;
 }
@@ -1307,7 +1204,13 @@ function createMiniPlayer(preview: boolean): HTMLElement {
   mini.querySelector('#preview-seek')?.addEventListener('input', (event) => {
     seekPreview((event.target as HTMLInputElement).valueAsNumber);
   });
-  bindSwipe(mini, 'mini');
+  bindSwipe(mini, 'mini', (direction) => {
+    if (direction === 'up') return mini.querySelector<HTMLElement>('#mini-open')?.click();
+    if (direction === 'down') return previewCandidate ? stopPreview() : engine.stop();
+    if (previewCandidate) return direction === 'left' ? previewNext() : previewPrev();
+    if (direction === 'left') void engine.next('mini-next');
+    else void engine.previous('mini-prev');
+  });
   mini.addEventListener('click', (event) => {
     if (event.target instanceof Element && event.target.closest('button, input')) return;
     if (showNowPlaying) return;
@@ -1376,9 +1279,11 @@ function syncMiniPlayer(): void {
 function syncPlaybackDom(): void {
   if (authPhase !== 'open') return;
   const activeId = previewCandidate ? null : playerState.currentTrack?.id;
-  document.querySelectorAll<HTMLElement>('.page [data-track-id]').forEach((row) => {
-    row.classList.toggle('playing', row.dataset.trackId === activeId);
-  });
+  const page = document.querySelector('.page');
+  if (page) {
+    page.querySelectorAll('[data-track-id].playing').forEach((row) => row.classList.remove('playing'));
+    markPlaying(page);
+  }
   document.querySelectorAll<HTMLElement>('[data-play-local-id]').forEach((button) => {
     const current = button.dataset.playLocalId === activeId;
     button.closest('.track-row')?.classList.toggle('playing', current);
@@ -1946,11 +1851,13 @@ function render(): void {
   };
 
   // Анимируем только новые панели и сообщения.
+  const restoreForm = captureFormState(root);
   const openOverlays = new Set(Array.from(root.querySelectorAll('.overlay'), (el) => el.id));
   const previousToast = root.querySelector('.toast')?.textContent;
   const settingsScroll = root.querySelector('#set-overlay .sheet')?.scrollTop ?? 0;
   const queueScroll = root.querySelector('#queue-overlay .sheet')?.scrollTop ?? 0;
 
+  list.disconnect();
   root.innerHTML = `
     <header class="topbar">
       <h1>${titles[activeTab]}</h1>
@@ -1965,7 +1872,7 @@ function render(): void {
     ${activeTab === 'search' ? renderSearchTab() : activeTab === 'playlists' ? renderPlaylistsTab() : renderLibraryTab()}
 
     <nav class="tabbar">
-      <button class="tab-btn ${activeTab === 'library' ? 'active' : ''}" data-tab="library">
+      <button class="tab-btn ${activeTab === 'library' ? 'active' : ''}" data-tab="library" title="Медиатека · повторное нажатие вверху открывает фильтр">
         ${icon('note')}<span>Медиатека</span>
       </button>
       <button class="tab-btn ${activeTab === 'playlists' ? 'active' : ''}" data-tab="playlists">
@@ -1974,7 +1881,7 @@ function render(): void {
       <button class="tab-btn ${activeTab === 'search' ? 'active' : ''}" data-tab="search">
         ${icon('search')}<span>Поиск</span>
       </button>
-      <button class="tab-btn ${activeTab === 'downloaded' ? 'active' : ''}" data-tab="downloaded">
+      <button class="tab-btn ${activeTab === 'downloaded' ? 'active' : ''}" data-tab="downloaded" title="Скачанные · повторное нажатие вверху открывает фильтр">
         ${icon('download')}<span>Скачанные</span>
       </button>
     </nav>
@@ -2002,135 +1909,35 @@ function render(): void {
 
   coverObserver?.disconnect();
   observeCovers(root);
+  mountList();
   bindDomEvents();
   syncPlaybackDom();
+  restoreForm();
 }
 
-type SwipeSurface = 'sheet' | 'detail' | 'mini';
-
-function swipeDirection(surface: SwipeSurface, dx: number, dy: number) {
-  if (surface === 'sheet') return dy > Math.abs(dx) ? 'down' : null;
-  if (surface === 'detail') return dx > Math.abs(dy) * 1.5 ? 'right' : null;
-  if (dy > Math.abs(dx) * 1.2) return 'down';
-  if (-dy > Math.abs(dx)) return 'up';
-  if (Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'left' : 'right';
-  return null;
+function openTrackMenu(button: HTMLElement): void {
+  trackMenuId = button.dataset.trackMenu ?? null;
+  document.getElementById('app')?.insertAdjacentHTML('beforeend', renderTrackMenu());
+  const sheet = document.querySelector<HTMLElement>('#track-menu-overlay .sheet');
+  if (!sheet) return;
+  sheet.parentElement?.classList.add('opening');
+  bindSwipe(sheet, 'sheet');
+  observeCovers(sheet);
+  bindTrackMenu(button);
+  document.getElementById('track-menu-close')?.focus({ preventScroll: true });
 }
 
-function dismissSheet(sheet: HTMLElement): void {
-  const overlay = sheet.closest<HTMLElement>('.overlay');
-  sheet.classList.add('dismissing');
-  // При уменьшенном движении перехода нет, и шторка закроется сразу.
-  const transitions = sheet.getAnimations().map((animation) => animation.finished);
-  void Promise.allSettled(transitions).then(() => {
-    if (overlay?.isConnected) overlay.click();
-  });
-}
-
-function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => void): void {
-  let start: Touch | null = null;
-  let direction: ReturnType<typeof swipeDirection> = null;
-
-  function reset(): void {
-    start = null;
-    if (!direction) return;
-    direction = null;
-    element.classList.remove('swiping');
-    element.style.removeProperty('transform');
-    element.style.removeProperty('opacity');
-  }
-
-  element.addEventListener('touchstart', (event) => {
-    reset();
-    if (event.touches.length !== 1 || element.classList.contains('dismissing')) return;
-    if (event.target instanceof Element && event.target.closest('input, select, textarea, .log-box, #lyrics-panel')) return;
-    if (surface === 'sheet' && element.scrollTop > 0) return;
-    start = event.touches[0];
-  }, { passive: true });
-
-  element.addEventListener('touchmove', (event) => {
-    if (!start) return;
-    const touch = event.touches[0];
-    if (event.touches.length !== 1 || touch.identifier !== start.identifier) return reset();
-    if (surface === 'sheet' && element.scrollTop > 0) return reset();
-
-    const dx = touch.clientX - start.clientX;
-    const dy = touch.clientY - start.clientY;
-    // Не перехватываем тап и не превращаем начатую прокрутку в свайп.
-    if (!direction && Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
-    const current = swipeDirection(surface, dx, dy);
-    if (!current || (direction && current !== direction)) return reset();
-    if (!direction) {
-      direction = current;
-      element.closest('.overlay')?.classList.remove('opening');
-      element.classList.add('swiping');
-    }
-
-    if (event.cancelable) event.preventDefault();
-    if (surface === 'mini' && direction === 'down') {
-      element.style.transform = `translateY(${dy}px)`;
-      element.style.opacity = String(Math.max(0, 1 - dy / 110));
-    } else if (surface === 'sheet') {
-      element.style.transform = `translateY(${dy}px)`;
-    } else if (surface === 'detail') {
-      element.style.transform = `translateX(${dx * 0.4}px)`;
-    } else {
-      const offset = direction === 'up' ? dy : dx;
-      const axis = direction === 'up' ? 'Y' : 'X';
-      element.style.transform = `translate${axis}(${Math.max(-24, Math.min(24, offset * 0.25))}px)`;
-    }
-  }, { passive: false });
-
-  element.addEventListener('touchend', (event) => {
-    if (!start || !direction) return reset();
-    const touch = event.changedTouches[0];
-    if (event.touches.length || touch.identifier !== start.identifier) return reset();
-    const dx = touch.clientX - start.clientX;
-    const dy = touch.clientY - start.clientY;
-    const swipe = direction;
-    if (surface === 'sheet' && element.scrollTop > 0) return reset();
-    reset();
-    if (event.cancelable) event.preventDefault();
-    if (swipe !== swipeDirection(surface, dx, dy)) return;
-
-    if (surface === 'sheet') {
-      if (dy > 90) dismissSheet(element);
-    } else if (surface === 'detail') {
-      if (dx > 75) goBack?.();
-    } else if (swipe === 'up') {
-      if (-dy > 35) document.getElementById('mini-open')?.click();
-    } else if (swipe === 'down') {
-      if (dy > 45) {
-        if (previewCandidate) stopPreview();
-        else engine.stop();
-      }
-    } else if (Math.abs(dx) > 55) {
-      if (previewCandidate) {
-        if (swipe === 'left') previewNext();
-        else previewPrev();
-      } else if (swipe === 'left') void engine.next('mini-next');
-      else void engine.previous('mini-prev');
-    }
-  }, { passive: false });
-
-  element.addEventListener('touchcancel', reset, { passive: true });
-}
-
-function bindQueueEvents(): void {
-  document.querySelectorAll<HTMLElement>('[data-track-menu]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      trackMenuId = btn.dataset.trackMenu ?? null;
-      render();
-    });
-  });
-
+function bindTrackMenu(trigger?: HTMLElement): void {
+  const overlay = document.getElementById('track-menu-overlay');
+  if (!overlay) return;
   const closeMenu = () => {
     trackMenuId = null;
-    render();
+    overlay.remove();
+    trigger?.focus({ preventScroll: true });
   };
   document.getElementById('track-menu-close')?.addEventListener('click', closeMenu);
-  document.getElementById('track-menu-overlay')?.addEventListener('click', (event) => {
-    if (event.target === event.currentTarget) closeMenu();
+  overlay.addEventListener('click', (event) => {
+    if (event.target === overlay) closeMenu();
   });
 
   const enqueue = (next: boolean) => {
@@ -2147,7 +1954,76 @@ function bindQueueEvents(): void {
   document.getElementById('queue-end')?.addEventListener('click', () => enqueue(false));
 
   document.getElementById('open-queue')?.addEventListener('click', openQueue);
-  bindQueueSheet();
+
+  document.querySelector<HTMLElement>('[data-remove-download]')?.addEventListener('click', async (event) => {
+    const id = (event.currentTarget as HTMLElement).dataset.removeDownload;
+    if (!id) return;
+    trackMenuId = null;
+    if (playerState.currentTrack?.id === id) engine.stop();
+    try {
+      await storage.removeDownload(id);
+      if (playingDownloads) removeTrackFromQueue(id);
+      await refreshLibrary();
+      showToast('Загрузка удалена. Трек остался в медиатеке.', 'ok');
+    } catch {
+      render();
+      showToast('Не удалось удалить загрузку', 'err');
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-del-track]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const id = el.dataset.delTrack;
+      if (!id) return;
+      const track = tracks.find((entry) => entry.id === id);
+      if (!track) return;
+      const warning = isDownloaded(track) && !remoteCandidate(track)
+        ? ' Файл будет удалён с устройства. Без копии его не восстановить.' : '';
+      if (!confirm('Удалить «' + track.title + '» из медиатеки и всех плейлистов?' + warning)) return;
+      trackMenuId = null;
+      if (playerState.currentTrack?.id === id) engine.stop();
+      try {
+        await storage.deleteTrack(id);
+      } catch (err) {
+        render();
+        return showToast(storageError(err), 'err');
+      }
+      storage.covers.delete(id);
+      coverColors.delete(id);
+      removeTrackFromQueue(id);
+      await refreshLibrary();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-export-track]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.exportTrack;
+      if (!id) return;
+      closeMenu();
+      void handleExportTrack(id);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-rm-from-pl]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      if (!selectedPlaylistId || !el.dataset.rmFromPl) return;
+      trackMenuId = null;
+      await storage.toggleTrackInPlaylist(selectedPlaylistId, el.dataset.rmFromPl);
+      await refreshLibrary();
+    });
+  });
+
+  document.getElementById('edit-track')?.addEventListener('click', () => {
+    const track = tracks.find((t) => t.id === trackMenuId);
+    if (!track) return;
+    const { id, title, artist, album } = track;
+    editingTrack = { id, title, artist, album };
+    trackMenuId = null;
+    render();
+    const input = document.querySelector<HTMLInputElement>('#track-editor [name=title]');
+    input?.focus();
+    input?.select();
+  });
 }
 
 function openQueue(): void {
@@ -2193,17 +2069,6 @@ function bindQueueSheet(): void {
 }
 
 function bindTrackEditor(): void {
-  document.getElementById('edit-track')?.addEventListener('click', () => {
-    const track = tracks.find((t) => t.id === trackMenuId);
-    if (!track) return;
-    const { id, title, artist, album } = track;
-    editingTrack = { id, title, artist, album };
-    trackMenuId = null;
-    render();
-    const input = document.querySelector<HTMLInputElement>('#track-editor [name=title]');
-    input?.focus();
-    input?.select();
-  });
   const form = document.querySelector<HTMLFormElement>('#track-editor');
   if (!form) return;
   const cancel = () => {
@@ -2252,7 +2117,8 @@ function removeTrackFromQueue(id: string): void {
 
 function bindDomEvents(): void {
   renderLyricsPanel();
-  bindQueueEvents();
+  bindTrackMenu();
+  bindQueueSheet();
   bindTrackEditor();
   document.querySelectorAll<HTMLElement>('.sheet').forEach((sheet) => bindSwipe(sheet, 'sheet'));
   const playlist = document.querySelector<HTMLElement>('.playlist-detail');
@@ -2278,7 +2144,17 @@ function bindDomEvents(): void {
 
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      activeTab = btn.dataset.tab as TabId;
+      const nextTab = btn.dataset.tab as TabId;
+      if (nextTab === activeTab && !selectedArtist && !selectedPlaylistId && !collection) {
+        if (window.scrollY > 4) window.scrollTo(0, 0);
+        else if (activeTab === 'search') document.getElementById('search-input')?.focus();
+        else if (activeTab === 'library' || activeTab === 'downloaded') {
+          if (filterOpen) document.getElementById('lib-filter')?.focus();
+          else document.getElementById('lib-filter-toggle')?.click();
+        }
+        return;
+      }
+      activeTab = nextTab;
       if (activeTab !== 'search') {
         collection = null;
         stopPreview();
@@ -2291,6 +2167,7 @@ function bindDomEvents(): void {
       selectedPlaylistId = null;
       selectedArtist = null;
       render();
+      window.scrollTo(0, 0);
     });
   });
 
@@ -2299,13 +2176,6 @@ function bindDomEvents(): void {
     button.addEventListener('click', () => {
       libraryView = button.dataset.libraryView === 'artists' ? 'artists' : 'tracks';
       render();
-    });
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-artist]').forEach((button) => {
-    button.addEventListener('click', () => {
-      selectedArtist = button.dataset.artist ?? null;
-      render();
-      window.scrollTo(0, 0);
     });
   });
   document.getElementById('btn-artist-back')?.addEventListener('click', () => {
@@ -2318,8 +2188,8 @@ function bindDomEvents(): void {
   });
 
   document.getElementById('btn-shuffle-all')?.addEventListener('click', () => {
-    const list = getLibraryTracks();
-    playList(list, Math.floor(Math.random() * list.length), true);
+    const items = getLibraryTracks();
+    playList(items, Math.floor(Math.random() * items.length), true);
   });
 
   document.getElementById('lib-sort')?.addEventListener('change', (e) => {
@@ -2328,7 +2198,6 @@ function bindDomEvents(): void {
       localStorage.setItem(SORT_KEY, librarySort);
     } catch {
       showToast('Сортировка сохранится только до перезагрузки');
-      return;
     }
     render();
   });
@@ -2342,90 +2211,21 @@ function bindDomEvents(): void {
     input.value = '';
   });
 
+  const filter = document.querySelector<HTMLInputElement>('#lib-filter');
   document.getElementById('lib-filter-toggle')?.addEventListener('click', () => {
-    if (libraryFilter) {
-      libraryFilter = '';
-      render();
+    if (libraryFilter && filter) {
+      libraryFilter = filter.value = '';
+      updateLibraryResults();
     }
     filterOpen = !filterOpen;
     document.getElementById('lib-filter-toggle')?.setAttribute('aria-expanded', String(filterOpen));
     document.querySelector('.filter-panel')?.toggleAttribute('inert', !filterOpen);
-    if (filterOpen) document.getElementById('lib-filter')?.focus();
+    if (filterOpen) filter?.focus();
   });
 
-  document.getElementById('lib-filter')?.addEventListener('input', (e) => {
-    libraryFilter = (e.target as HTMLInputElement).value;
-    render();
-    const el = document.getElementById('lib-filter') as HTMLInputElement | null;
-    if (el) {
-      el.focus();
-      el.setSelectionRange(el.value.length, el.value.length);
-    }
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-play-lib]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const idx = Number(el.dataset.playLib);
-      playList(getLibraryTracks(), idx);
-    });
-  });
-
-  document.querySelector<HTMLElement>('[data-remove-download]')?.addEventListener('click', async (event) => {
-    const id = (event.currentTarget as HTMLElement).dataset.removeDownload;
-    if (!id) return;
-    trackMenuId = null;
-    if (playerState.currentTrack?.id === id) engine.stop();
-    try {
-      await storage.removeDownload(id);
-      if (playingDownloads) removeTrackFromQueue(id);
-      await refreshLibrary();
-      showToast('Загрузка удалена. Трек остался в медиатеке.', 'ok');
-    } catch {
-      render();
-      showToast('Не удалось удалить загрузку', 'err');
-    }
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-del-track]').forEach((el) => {
-    el.addEventListener('click', async () => {
-      const id = el.dataset.delTrack;
-      if (!id) return;
-      const track = tracks.find((entry) => entry.id === id);
-      if (!track) return;
-      const warning = isDownloaded(track) && !remoteCandidate(track)
-        ? ' Файл будет удалён с устройства. Без копии его не восстановить.' : '';
-      if (!confirm('Удалить «' + track.title + '» из медиатеки и всех плейлистов?' + warning)) return;
-      trackMenuId = null;
-      if (playerState.currentTrack?.id === id) engine.stop();
-      try {
-        await storage.deleteTrack(id);
-      } catch (err) {
-        render();
-        return showToast(storageError(err), 'err');
-      }
-      storage.covers.delete(id);
-      coverColors.delete(id);
-      removeTrackFromQueue(id);
-      await refreshLibrary();
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-open-pl]').forEach((el) => {
-    el.addEventListener('click', () => {
-      trackMenuId = null;
-      playlistModalTrackId = el.dataset.openPl || null;
-      render();
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-export-track]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const id = el.dataset.exportTrack;
-      if (!id) return;
-      trackMenuId = null;
-      render();
-      void handleExportTrack(id);
-    });
+  filter?.addEventListener('input', () => {
+    libraryFilter = filter.value;
+    updateLibraryResults();
   });
 
   // Playlists events
@@ -2447,6 +2247,7 @@ function bindDomEvents(): void {
       if (!selectedPlaylistId || !name) return renameInput.focus();
       try {
         await storage.renamePlaylist(selectedPlaylistId, name);
+        renameForm.hidden = true;
         await refreshLibrary();
       } catch {
         showToast('Не удалось переименовать плейлист', 'err');
@@ -2459,6 +2260,7 @@ function bindDomEvents(): void {
     const name = input?.value.trim();
     if (!name) return;
     await storage.createPlaylist(name);
+    if (input?.value.trim() === name) input.value = '';
     await refreshLibrary();
   });
 
@@ -2495,23 +2297,6 @@ function bindDomEvents(): void {
     playList(list, Math.floor(Math.random() * list.length), true);
   });
 
-  document.querySelectorAll<HTMLElement>('[data-play-pl-idx]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const pl = playlists.find((p) => p.id === selectedPlaylistId);
-      if (!pl) return;
-      playList(getPlaylistTracks(pl), Number(el.dataset.playPlIdx));
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-rm-from-pl]').forEach((el) => {
-    el.addEventListener('click', async () => {
-      if (!selectedPlaylistId || !el.dataset.rmFromPl) return;
-      trackMenuId = null;
-      await storage.toggleTrackInPlaylist(selectedPlaylistId, el.dataset.rmFromPl);
-      await refreshLibrary();
-    });
-  });
-
   const detail = document.querySelector<HTMLElement>('.collection-detail');
   if (detail) bindSwipe(detail, 'detail', closeCollection);
   document.getElementById('collection-back')?.addEventListener('click', closeCollection);
@@ -2525,6 +2310,7 @@ function bindDomEvents(): void {
 
   // Search events
   document.getElementById('provider-select')?.addEventListener('change', (e) => {
+    cancelSearch();
     selectedProviderId = (e.target as HTMLSelectElement).value;
     searchResults = [];
     searchError = null;
@@ -2533,63 +2319,15 @@ function bindDomEvents(): void {
 
   document.getElementById('search-input')?.addEventListener('input', (e) => {
     searchQuery = (e.target as HTMLInputElement).value;
-    const browse = document.getElementById('browse');
-    if (browse) browse.hidden = isSearching || Boolean(searchQuery.trim());
-    if (!searchQuery.trim()) {
-      searchResults = [];
-      searchError = null;
-      document.getElementById('search-results')?.replaceChildren();
-      document.getElementById('search-error')?.remove();
-    }
+    cancelSearch();
+    searchError = null;
+    searchResults = [];
+    syncSearchResults();
   });
 
   document.getElementById('search-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     void handleSearch();
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const items = collection?.items ?? searchResults;
-      const index = items.findIndex((c) => c.id === btn.dataset.previewId);
-      if (index < 0) return;
-      previewQueue = [...items];
-      if (previewCandidate?.id === items[index].id) {
-        previewIndex = index;
-        togglePreview();
-      } else {
-        void playPreview(index);
-      }
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-save-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const candidate = (collection?.items ?? searchResults).find((c) => c.id === btn.dataset.saveId);
-      if (candidate) void saveCandidate(candidate);
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('.page [data-dl-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.dlId;
-      if (!id) return;
-      const track = findLocalBySourceId(id);
-      const cand = (collection?.items ?? searchResults).find((c) => c.id === id) || (track && remoteCandidate(track));
-      if (cand) void handleDownloadCandidate(cand);
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-play-local-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.playLocalId;
-      if (id === playerState.currentTrack?.id && !previewCandidate) {
-        void engine.togglePlayPause();
-        return;
-      }
-      const idx = tracks.findIndex((t) => t.id === id);
-      if (idx >= 0) playList(tracks, idx);
-    });
   });
 
   bindNowPlaying();
@@ -2611,6 +2349,7 @@ function bindDomEvents(): void {
     if (!name || !playlistModalTrackId) return;
     const pl = await storage.createPlaylist(name);
     await storage.toggleTrackInPlaylist(pl.id, playlistModalTrackId);
+    if (input?.value.trim() === name) input.value = '';
     await refreshLibrary();
   });
   document.querySelectorAll<HTMLElement>('[data-toggle-pl]').forEach((el) => {
@@ -2653,6 +2392,9 @@ function bindDomEvents(): void {
     } catch {
       return showToast('Проверьте HTTPS-адрес Relay', 'err');
     }
+    cancelSearch();
+    searchError = null;
+    searchResults = [];
     sourceConfig = { relayUrl: relay, relayToken: forget ? '' : token || (changed ? '' : sourceConfig.relayToken), imusicOrigin: origin };
     if (!saveConfig(sourceConfig)) showToast('Настройки действуют только до перезагрузки', 'err');
     if (changed || forget) {
@@ -2821,6 +2563,10 @@ function enterLibrary(token?: string): void {
 
 function lockApp(): void {
   authPhase = 'locked';
+  cancelSearch();
+  searchQuery = '';
+  searchResults = [];
+  searchError = null;
   for (const controller of downloads.values()) controller.abort();
   backupParts = [];
   sharedParts.clear();
@@ -2838,6 +2584,7 @@ function lockApp(): void {
   stopPreview();
   engine.stop();
   persistence.clear();
+  list.disconnect();
   coverObserver?.disconnect();
   storage.covers.clear();
   coverColors.clear();
@@ -2940,5 +2687,74 @@ async function startApp(): Promise<void> {
   authPhase = 'locked';
   renderLock(message);
 }
+
+// Delegate once so rows added during filtering and scrolling need no listeners.
+const app = document.getElementById('app');
+app?.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  if (event.target instanceof HTMLElement && event.target.matches('.track-meta[role=button]')) {
+    event.preventDefault();
+    if (!event.repeat) event.target.click();
+  }
+});
+
+app?.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element) || authPhase !== 'open') return;
+  const action = event.target.closest<HTMLElement>(
+    '[data-track-menu], [data-play-lib], [data-play-pl-idx], [data-artist], [data-dl-id], [data-open-pl], ' +
+    '[data-reset-filter], [data-empty-action], [data-play-local-id], [data-preview-id], [data-save-id], [data-search-retry]'
+  );
+  if (!action) return;
+  const data = action.dataset;
+  if (data.openPl) {
+    trackMenuId = null;
+    playlistModalTrackId = data.openPl;
+    return render();
+  }
+  if (!action.closest('.page')) return;
+  if (data.searchRetry !== undefined) return void handleSearch();
+  if (data.playLocalId) {
+    if (data.playLocalId === playerState.currentTrack?.id && !previewCandidate) return void engine.togglePlayPause();
+    const index = tracks.findIndex((track) => track.id === data.playLocalId);
+    if (index >= 0) playList(tracks, index);
+    return;
+  }
+  if (data.previewId || data.saveId) {
+    const items = collection?.items ?? searchResults;
+    const index = items.findIndex((candidate) => candidate.id === (data.previewId || data.saveId));
+    if (index < 0) return;
+    if (data.saveId) return void saveCandidate(items[index]);
+    previewQueue = [...items];
+    if (previewCandidate?.id === items[index].id) {
+      previewIndex = index;
+      togglePreview();
+    } else void playPreview(index);
+    return;
+  }
+  if (data.trackMenu) return openTrackMenu(action);
+  if (data.playLib !== undefined) return playList(getLibraryTracks(), Number(data.playLib));
+  if (data.playPlIdx !== undefined) {
+    const pl = playlists.find((p) => p.id === selectedPlaylistId);
+    if (pl) playList(getPlaylistTracks(pl), Number(data.playPlIdx));
+  } else if (data.artist !== undefined) {
+    selectedArtist = data.artist;
+    render();
+    window.scrollTo(0, 0);
+  } else if (data.dlId) {
+    const track = findLocalBySourceId(data.dlId);
+    const candidate = (collection?.items ?? searchResults).find((c) => c.id === data.dlId) || (track && remoteCandidate(track));
+    if (candidate) void handleDownloadCandidate(candidate);
+  } else if (data.resetFilter !== undefined) {
+    const filter = document.querySelector<HTMLInputElement>('#lib-filter');
+    if (filter) {
+      libraryFilter = filter.value = '';
+      updateLibraryResults();
+      filter.focus();
+    }
+  } else if (data.emptyAction !== undefined) {
+    if (activeTab === 'downloaded') document.querySelector<HTMLButtonElement>('[data-tab=library]')?.click();
+    else document.getElementById('import-files-input')?.click();
+  }
+});
 
 void startApp();
