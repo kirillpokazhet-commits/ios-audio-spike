@@ -292,3 +292,21 @@ test('mixed queues survive reload and early advance only applies while hidden', 
   assert.equal(engine.getState().currentIndex,1);
   engine.stop();
 });
+
+test('pausing while OPFS opens the preview keeps a paused local file', async () => {
+  const {engine, coordinator} = setup();
+  const gate = Promise.withResolvers();
+  let local = false;
+  const preview = makePreview(coordinator, engine, () => local ? gate.promise : undefined);
+  preview.select([track('a',false)],0);
+  preview.audio.currentTime = 12;
+  local = true;
+  const pending = preview.downloaded('a');
+  preview.toggle();
+  gate.resolve(file());
+  await pending;
+  assert.equal(preview.audio.paused,true);
+  assert.match(preview.audio.src,/^blob:/);
+  assert.equal(preview.position,12);
+  preview.stop();
+});

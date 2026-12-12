@@ -18,5 +18,7 @@ test('a swipe must finish in its initial direction beyond the action threshold',
   assert.equal(passesThreshold('mini','left',65,2), false);
   assert.equal(passesThreshold('mini','right',50,0), false);
   assert.equal(passesThreshold('mini','down',1,42), false);
+  assert.equal(passesThreshold('mini','down',4,65), false);
+  assert.equal(passesThreshold('mini','down',4,80), true);
   assert.equal(passesThreshold('mini','up',1,-45), true);
 });

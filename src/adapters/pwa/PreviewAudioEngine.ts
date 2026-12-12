@@ -136,7 +136,8 @@ export class PreviewAudioEngine {
     const version = this.version;
     try {
       const local = await file;
-      if (this.version !== version || !this.session.owns('preview') || this.localUrl) return;
+      const pausedHere = this.state === 'paused' && this.candidate?.id === id;
+      if ((this.version !== version && !pausedHere) || !this.session.owns('preview') || this.localUrl) return;
       // Capture the live position after the read. A paused preview remains paused.
       this.version++;
       this.resumeAt = this.position;

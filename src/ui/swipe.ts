@@ -110,6 +110,6 @@ export function passesThreshold(surface: SwipeSurface, direction: Direction, dx:
   if (surface === 'sheet') return dy > 90;
   if (surface === 'detail') return dx > 75;
   if (direction === 'up') return -dy > 35;
-  if (direction === 'down') return dy > 45;
+  if (direction === 'down') return dy > 70;
   return Math.abs(dx) > 55;
 }
