@@ -1,5 +1,7 @@
 import imusicCatalog from '../relay/collections.json';
 import './styles.css';
+import { DownloadActivity } from './ui/downloadActivity';
+import { connectionNotice, requestError, searchFeedback } from './ui/network';
 import { captureFormState } from './ui/formState';
 import { bindSwipe } from './ui/swipe';
 import { ProgressiveList } from './ui/progressiveList';
@@ -112,8 +114,9 @@ let searchQuery = '';
 let searchResults: ExternalTrackCandidate[] = [];
 let isSearching = false;
 let searchError: string | null = null;
-const downloads = new Map<string, AbortController>();
-const downloadProgressMap = new Map<string, string>();
+const transfers = new DownloadActivity();
+let emptySearch = false;
+let unavailableSources: string[] = [];
 
 let playlistModalTrackId: string | null = null;
 let trackMenuId: string | null = null;
@@ -419,7 +422,7 @@ async function handleExportTrack(trackId: string): Promise<void> {
 }
 
 async function checkLibrary(): Promise<void> {
-  if (backupBusy || importingFiles || downloadProgressMap.size) {
+  if (backupBusy || importingFiles || transfers.active.size) {
     return showToast('Дождитесь завершения загрузок и импорта');
   }
   backupBusy = true;
@@ -539,6 +542,8 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
 let activeSearch: AbortController | undefined;
 
 function cancelSearch(): void {
+  emptySearch = false;
+  unavailableSources = [];
   activeSearch?.abort();
   activeSearch = undefined;
   isSearching = false;
@@ -564,17 +569,20 @@ async function handleSearch(): Promise<void> {
   const request = new AbortController();
   activeSearch = request;
   isSearching = true;
+  emptySearch = false;
+  unavailableSources = [];
   searchResults = [];
   searchError = null;
   syncSearchResults();
   try {
-    const items = await searchSources(providers, selectedProviderId, query, sourceConfig, request.signal);
+    const { items, unavailable } = await searchSources(providers, selectedProviderId, query, sourceConfig, request.signal);
     if (request !== activeSearch) return;
     searchResults = items;
-    if (!items.length) searchError = 'Ничего не найдено. Попробуйте изменить запрос.';
+    emptySearch = !items.length;
+    unavailableSources = unavailable;
   } catch (error) {
     if (request !== activeSearch) return;
-    searchError = navigator.onLine === false ? 'Нет сети. Скачанные треки доступны без интернета.' : storageError(error);
+    searchError = requestError(error);
     diagLog.log('ERROR', 'Ошибка поиска — ' + searchError);
   } finally {
     if (request === activeSearch) {
@@ -589,15 +597,18 @@ async function saveCandidate(candidate: ExternalTrackCandidate): Promise<void> {
   try {
     await storage.saveRemoteTrack(candidate);
     await refreshLibrary(true);
+    showToast(`В медиатеке · «${candidate.title}»`, 'ok', 2200);
   } catch {
     showToast('Не удалось добавить трек в медиатеку', 'err');
   }
 }
 
 function syncDownload(candidate: ExternalTrackCandidate): void {
+  if (authPhase !== 'open') return;
+  transfers.sync();
   const id = CSS.escape(candidate.id);
   const local = findLocalBySourceId(candidate.id);
-  const busy = downloadProgressMap.has(candidate.id);
+  const busy = transfers.active.has(candidate.id);
   document.querySelectorAll<HTMLElement>(`[data-dl-id="${id}"]`).forEach(button => {
     const row = button.closest('.search-result');
     if (row && local) {
@@ -635,59 +646,53 @@ function syncDownload(candidate: ExternalTrackCandidate): void {
 }
 
 async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promise<void> {
-  if (downloadProgressMap.has(candidate.id)) {
-    downloads.get(candidate.id)?.abort();
+  if (transfers.active.has(candidate.id)) {
+    transfers.active.get(candidate.id)?.controller?.abort();
     return;
   }
   if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
-  if (downloadProgressMap.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
+  if (transfers.active.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
   if (!navigator.storage?.getDirectory) return showToast('Браузер не поддерживает хранение аудио (OPFS).', 'err');
   const local = findLocalBySourceId(candidate.id);
-  if (local && isDownloaded(local)) return;
+  if (local && isDownloaded(local)) {
+    transfers.failed.delete(candidate.id);
+    transfers.sync();
+    return showToast('Трек уже скачан');
+  }
   const provider = providers.find((p) => p.id === candidate.sourceId);
   if (!provider) return showToast('Источник трека недоступен', 'err');
 
-  searchError = null;
   const controller = new AbortController();
-  downloads.set(candidate.id, controller);
-  downloadProgressMap.set(candidate.id, '0%');
+  transfers.begin(candidate, controller);
+  let failure: string | undefined;
   syncDownload(candidate);
   let frame = 0;
 
   try {
     const result = await downloadCandidateToLibrary(candidate, provider, sourceConfig, storage, (p) => {
       const label = p.percent !== null ? `${p.percent}%` : formatBytes(p.loadedBytes);
-      if (downloadProgressMap.get(candidate.id) === label) return;
-      downloadProgressMap.set(candidate.id, label);
-      if (!frame) frame = requestAnimationFrame(() => {
-        frame = 0;
-        document.querySelectorAll(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach(btn => {
-          btn.textContent = downloadProgressMap.get(candidate.id) + ' ×';
+      if (transfers.progress(candidate.id, label) && !frame) {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          transfers.paint(candidate.id);
         });
-      });
+      }
     }, local?.id, controller.signal, () => {
       cancelAnimationFrame(frame);
-      downloads.delete(candidate.id);
-      downloadProgressMap.set(candidate.id, 'Запись…');
-      document.querySelectorAll<HTMLButtonElement>(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
-        btn.disabled = true;
-        btn.textContent = 'Запись…';
-        btn.setAttribute('aria-label', 'Сохранение трека');
-      });
+      transfers.saving(candidate.id);
+      transfers.paint(candidate.id);
+      transfers.sync();
     });
     await refreshLibrary(true, 'download');
-    if (result.duplicate) {
-      showToast(`Уже в медиатеке (дубль SHA-256): «${result.track.title}»`, 'info');
-    }
+    showToast(result.duplicate ? `Уже в медиатеке · «${result.track.title}»` : `Скачано · «${result.track.title}»`, 'ok', 2300);
   } catch (err) {
     if (controller.signal.aborted) return showToast('Загрузка отменена');
-    const message = `Не удалось скачать "${candidate.title}": ${storageError(err)}`;
-    diagLog.log('ERROR', message);
-    showToast(message, 'err');
+    failure = requestError(err);
+    diagLog.log('ERROR', `Не удалось скачать «${candidate.title}». ${failure}`);
+    showToast(`Не удалось скачать «${candidate.title}». Повторите в «Скачанных».`, 'err');
   } finally {
     cancelAnimationFrame(frame);
-    downloadProgressMap.delete(candidate.id);
-    downloads.delete(candidate.id);
+    transfers.finish(candidate.id, failure);
     syncDownload(candidate);
   }
 }
@@ -751,8 +756,9 @@ function renderCover(track: LocalTrack | ExternalTrackCandidate | null, player =
 }
 
 function downloadButton(id: string, withLabel = false): string {
-  const progress = downloadProgressMap.get(id);
-  const cancel = downloads.has(id);
+  const job = transfers.active.get(id);
+  const progress = job?.progress;
+  const cancel = job?.controller;
   const label = cancel ? 'Отменить загрузку' : progress || 'Скачать';
   return `<button class="sm primary" data-dl-id="${esc(id)}" title="${esc(label)}" aria-label="${esc(label)}" ${progress && !cancel ? 'disabled' : ''}>
     ${progress ? esc(progress) + (cancel ? ' ×' : '') : icon('download') + (withLabel ? ' Скачать' : '')}
@@ -842,8 +848,7 @@ function updateLibraryResults(): void {
   if (!results) return;
   const scope = libraryScope();
   const visible = getLibraryTracks(scope);
-  const count = document.querySelector('.library-count');
-  if (count) count.textContent = trackCount(visible.length);
+  document.querySelectorAll('.library-count').forEach(count => count.textContent = trackCount(visible.length));
   document.querySelectorAll<HTMLButtonElement>('#btn-play-all, #btn-shuffle-all').forEach((button) => {
     button.disabled = !visible.length;
   });
@@ -947,7 +952,7 @@ async function openCollection(card: CollectionCard): Promise<void> {
     collection.items = items;
   } catch (err) {
     if (collection !== view) return;
-    collection.error = err instanceof Error ? err.message : 'Не удалось загрузить подборку';
+    collection.error = requestError(err);
   }
   if (activeTab === 'search') render();
 }
@@ -1016,7 +1021,7 @@ function renderCandidates(items: ExternalTrackCandidate[]): string {
                   ${local && isDownloaded(local) && previews.candidate?.id !== c.id
                     ? `<button class="sm" data-play-local-id="${esc(local.id)}" aria-label="Воспроизвести">${icon('play')}</button>`
                     : `<button class="sm" data-preview-id="${esc(c.id)}" title="Превью" aria-label="Превью">${icon('play')}</button>`}
-                  ${local ? '' : `<button class="sm" data-save-id="${esc(c.id)}" title="В медиатеку" aria-label="В медиатеку" ${downloadProgressMap.has(c.id) ? 'disabled' : ''}>${icon('plus')}</button>`}
+                  ${local ? '' : `<button class="sm" data-save-id="${esc(c.id)}" title="В медиатеку" aria-label="В медиатеку" ${transfers.active.has(c.id) ? 'disabled' : ''}>${icon('plus')}</button>`}
                   ${local ? downloadStatus(local) : downloadButton(c.id)}
                 </div>
                 ${local ? `<div class="saved-actions">
@@ -1032,10 +1037,8 @@ function renderCandidates(items: ExternalTrackCandidate[]): string {
 }
 
 function renderSearchResults(): string {
-  if (searchError) return `<div class="banner err" id="search-error" role="status">
-    ${esc(searchError)} <button type="button" data-search-retry>Повторить</button>
-  </div>`;
-  return searchResults.length ? renderCandidates(searchResults) : '';
+  return searchFeedback(isSearching, searchError, unavailableSources, emptySearch) +
+    (searchResults.length ? renderCandidates(searchResults) : '');
 }
 
 function renderSearchTab(): string {
@@ -1065,7 +1068,7 @@ function renderSearchTab(): string {
       }
 
       <form id="search-form" class="input-row">
-        <input id="search-input" class="text-input" type="search" placeholder="Исполнитель или название песни..." value="${esc(searchQuery)}" />
+        <input id="search-input" aria-label="Поиск музыки" enterkeyhint="search" class="text-input" type="search" placeholder="Исполнитель или название песни..." value="${esc(searchQuery)}" />
         <button type="submit" class="primary" aria-label="${isSearching ? 'Поиск' : 'Найти'}" ${isSearching ? 'disabled' : ''}>${isSearching ? icon('loading') : 'Найти'}</button>
       </form>
 
@@ -1383,7 +1386,7 @@ function previewActions(candidate: ExternalTrackCandidate): string {
   const local = findLocalBySourceId(candidate.id);
   const save = local
     ? `<button disabled>${icon('check')} В медиатеке</button>`
-    : `<button id="np-save" ${downloadProgressMap.has(candidate.id) ? 'disabled' : ''}>${icon('plus')} В медиатеку</button>`;
+    : `<button id="np-save" ${transfers.active.has(candidate.id) ? 'disabled' : ''}>${icon('plus')} В медиатеку</button>`;
   const download = local && isDownloaded(local)
     ? `<button disabled>${icon('check')} Скачано</button>`
     : downloadButton(candidate.id, true);
@@ -1584,7 +1587,7 @@ function renderQueueSheet(): string {
       <div class="sheet" role="dialog" aria-label="Очередь">
         <div class="sheet-head">
           <h2>Очередь</h2>
-          <button id="queue-close">Готово</button>
+          <button id="queue-close">Закрыть</button>
         </div>
         ${current ? `<div class="track-row playing">${queueTrackInfo(current)}${icon('note')}</div>` : ''}
         ${upcoming.length ? `
@@ -1657,7 +1660,7 @@ function updateLabel(): string {
 function syncUpdateButton(): void {
   const button = document.querySelector<HTMLButtonElement>('#btn-update-app');
   if (!button) return;
-  button.disabled = updatingApp || backupBusy || importingFiles || downloadProgressMap.size > 0;
+  button.disabled = updatingApp || backupBusy || importingFiles || transfers.active.size > 0;
   button.innerHTML = updateLabel();
 }
 
@@ -1667,7 +1670,7 @@ function canUpdate(): boolean {
     showToast('Поставьте музыку на паузу перед обновлением');
     return false;
   }
-  if (backupBusy || importingFiles || downloadProgressMap.size || backupParts.length || savingCollections.size) {
+  if (backupBusy || importingFiles || transfers.active.size || backupParts.length || savingCollections.size) {
     showToast('Завершите загрузки, импорт или экспорт перед обновлением');
     return false;
   }
@@ -1709,7 +1712,7 @@ function formatLog(): string {
 
 function renderSettingsModal(): string {
   if (!showSettings) return '';
-  const busy = backupBusy || updatingApp || importingFiles || downloadProgressMap.size > 0;
+  const busy = backupBusy || updatingApp || importingFiles || transfers.active.size > 0;
   const logText = formatLog();
 
   return `
@@ -1811,6 +1814,8 @@ function render(): void {
         <button class="icon-btn" id="btn-settings" title="Настройки" aria-label="Настройки">${icon('settings')}</button>
       </div>
     </header>
+    <div id="connection" role="status"></div>
+    ${activeTab === 'downloaded' && !selectedGroup ? `<div id="download-activity">${transfers.render()}</div>` : ''}
     <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac,.zip,application/zip" />
 
     ${activeTab === 'search' ? renderSearchTab() : activeTab === 'playlists' ? renderPlaylistsTab() : renderLibraryTab()}
@@ -1826,7 +1831,7 @@ function render(): void {
         ${icon('search')}<span>Поиск</span>
       </button>
       <button class="tab-btn ${activeTab === 'downloaded' ? 'active' : ''}" data-tab="downloaded" title="Скачанные · повторное нажатие вверху открывает фильтр">
-        ${icon('download')}<span>Скачанные</span>
+        ${icon('download')}<span>Скачанные</span>${transfers.badge()}
       </button>
     </nav>
 
@@ -1844,6 +1849,10 @@ function render(): void {
   });
   const toast = root.querySelector('.toast');
   if (toast && toast.textContent !== previousToast) toast.classList.add('opening');
+  const count = root.querySelector('.library-toolbar .library-count');
+  if (count) root.querySelector('.topbar h1')?.append(count.cloneNode(true));
+  root.querySelector('.tab-btn.active')?.setAttribute('aria-current', 'page');
+  syncConnection();
   const queueSheet = root.querySelector('#queue-overlay .sheet');
   const settingsSheet = root.querySelector('#set-overlay .sheet');
   if (settingsSheet) settingsSheet.scrollTop = settingsScroll;
@@ -2108,7 +2117,11 @@ function bindDomEvents(): void {
   };
 
   document.getElementById('btn-top-search')?.addEventListener('click', openSearchWithFocus);
-  document.getElementById('btn-home-open-search')?.addEventListener('click', openSearchWithFocus);
+  document.getElementById('btn-home-open-search')?.addEventListener('click', () => {
+    if (navigator.onLine !== false) return openSearchWithFocus();
+    if (!filterOpen) document.getElementById('lib-filter-toggle')?.click();
+    else document.getElementById('lib-filter')?.focus();
+  });
 
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2391,6 +2404,7 @@ function bindDomEvents(): void {
     cancelSearch();
     searchError = null;
     searchResults = [];
+    transfers.failed.clear();
     sourceConfig = { relayUrl: relay, relayToken: forget ? '' : token || (changed ? '' : sourceConfig.relayToken), imusicOrigin: origin };
     if (!saveConfig(sourceConfig)) showToast('Настройки действуют только до перезагрузки', 'err');
     if (changed || forget) {
@@ -2462,9 +2476,23 @@ function flushPlayback(): void {
   if (authPhase === 'open') persistence.save(engine.getState(), playingDownloads, true);
 }
 
+function syncConnection(): void {
+  const notice = document.getElementById('connection');
+  if (notice) notice.innerHTML = connectionNotice(activeTab === 'downloaded');
+  const search = document.querySelector<HTMLButtonElement>('#btn-home-open-search');
+  if (search) {
+    const offline = navigator.onLine === false;
+    search.hidden = offline && !document.getElementById('lib-filter');
+    search.querySelector('span')!.textContent = offline ? 'Найти в моих треках' : 'Найти музыку...';
+  }
+}
+
+window.addEventListener('online', syncConnection);
+window.addEventListener('offline', syncConnection);
 window.addEventListener('pagehide', flushPlayback);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) flushPlayback();
+  else syncConnection();
 });
 
 engine.subscribe((state) => {
@@ -2563,7 +2591,7 @@ function lockApp(): void {
   searchQuery = '';
   searchResults = [];
   searchError = null;
-  for (const controller of downloads.values()) controller.abort();
+  transfers.cancelAll();
   backupParts = [];
   sharedParts.clear();
   backupIssues = [];
@@ -2691,6 +2719,30 @@ app?.addEventListener('keydown', (event) => {
 
 app?.addEventListener('click', (event) => {
   if (!(event.target instanceof Element) || authPhase !== 'open') return;
+  const target = event.target.closest<HTMLButtonElement>('button');
+  if (target?.hasAttribute('data-go-downloads')) {
+    document.querySelector<HTMLButtonElement>('[data-tab=downloaded]')?.click();
+    return;
+  }
+  if (target?.hasAttribute('data-change-query')) {
+    const input = document.querySelector<HTMLInputElement>('#search-input');
+    input?.focus();
+    input?.select();
+    return;
+  }
+  if (target?.closest('#download-activity')) {
+    const { cancelDownload, retryDownload, dismissDownload } = target.dataset;
+    if (cancelDownload) transfers.active.get(cancelDownload)?.controller?.abort();
+    if (dismissDownload) {
+      transfers.failed.delete(dismissDownload);
+      transfers.sync();
+    }
+    if (retryDownload) {
+      const failed = transfers.failed.get(retryDownload);
+      if (failed) void handleDownloadCandidate(failed.track);
+    }
+    return;
+  }
   const action = event.target.closest<HTMLElement>(
     '[data-track-menu], [data-play-lib], [data-play-pl-idx], [data-artist], [data-dl-id], [data-open-pl], ' +
     '[data-reset-filter], [data-empty-action], [data-play-local-id], [data-preview-id], [data-save-id], [data-search-retry]'

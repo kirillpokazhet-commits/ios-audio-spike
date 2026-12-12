@@ -2,7 +2,7 @@ require('./load.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readTrack, readPlaylist } = require('../src/core/libraryRecords.ts');
-const { selectTracks, groupArtists } = require('../src/ui/library.ts');
+const { selectTracks, groupLibrary } = require('../src/ui/library.ts');
 
 test('damaged library rows stay searchable without changing original values', () => {
   const issues = [];
@@ -11,7 +11,8 @@ test('damaged library rows stay searchable without changing original values', ()
   assert.equal(t.isDownloaded, true);
   assert.equal(t.addedAt, 0);
   assert.equal(selectTracks([t], null, 'test', 'recent').length, 1);
-  assert.equal(groupArtists([t], [t]).length, 1);
+  assert.equal(groupLibrary([t], [t], 'artists').length, 1);
+  assert.equal(groupLibrary([t], [t], 'albums').length, 1);
   assert.equal(row.title, null);
   assert.equal(readTrack({ ...row, opfsPath: '../a.mp3' }).isDownloaded, false);
   assert.equal(readTrack({ id: null }, issues), null);
