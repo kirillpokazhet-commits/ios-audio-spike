@@ -13,6 +13,8 @@ import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvid
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
 import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsService';
 import { computeBlobSha256 } from './core/hash';
+import { cleanTag, readAudioTags } from './core/import/tagReader';
+import { archiveFileName, openAlbumArchive } from './core/import/albumArchive';
 import {
   exportFullLibraryBackup,
   exportPlaylistsJsonBackup,
@@ -64,6 +66,8 @@ let playerState: PlayerStateSnapshot = engine.getState();
 let logs: DiagnosticLogEntry[] = diagLog.getEntries();
 
 let libraryFilter = '';
+let libraryView: 'tracks' | 'artists' = 'tracks';
+let selectedArtist: string | null = null;
 let filterOpen = false;
 const SORT_KEY = 'gem_music_library_sort_v1';
 const sortOptions = { recent: 'Недавние', title: 'По названию (А–Я)', artist: 'По исполнителю (А–Я)' };
@@ -248,8 +252,8 @@ function esc(str: string): string {
     .replaceAll('"', '&quot;');
 }
 
-function guessMimeType(file: File): string {
-  if (file.type) return file.type;
+function guessMimeType(file: Pick<File, 'name' | 'type'>): string {
+  if (file.type && file.type !== 'application/octet-stream') return file.type;
   const lower = file.name.toLowerCase();
   if (lower.endsWith('.mp3')) return 'audio/mpeg';
   if (lower.endsWith('.m4a') || lower.endsWith('.mp4')) return 'audio/mp4';
@@ -286,41 +290,85 @@ async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
   render();
 }
 
+async function importAudioFile(file: File, album = 'Импорт', getCover?: () => Promise<Blob | undefined>) {
+  const sha256 = await computeBlobSha256(file);
+  const existing = sha256 ? await storage.findTrackBySha256(sha256) : null;
+  if (existing) return { track: existing, added: false };
+
+  const tags = await readAudioTags(file);
+  const fallback = parseFileName(file.name);
+  const id = crypto.randomUUID ? crypto.randomUUID() : 'imp-' + Date.now() + '-' + Math.random();
+  const track = await storage.saveAudioFile(file, {
+    id,
+    sha256,
+    title: tags.title ?? cleanTag(fallback.title) ?? fallback.title,
+    artist: tags.artist ?? cleanTag(fallback.artist) ?? fallback.artist,
+    album: tags.album ?? album,
+    fileName: file.name,
+    mimeType: guessMimeType(file),
+    durationSec: tags.durationSec ?? 0,
+  }, tags.coverBlob ?? await getCover?.());
+  return { track, added: track.id === id };
+}
+
+let importingFiles = false;
+
 async function handleImportFiles(fileList: FileList | null): Promise<void> {
-  if (!fileList || fileList.length === 0) return;
-  let added = 0;
-  let duplicates = 0;
-  for (const file of Array.from(fileList)) {
-    const sha256 = await computeBlobSha256(file);
-    if (sha256) {
-      const existing = await storage.findTrackBySha256(sha256);
-      if (existing) {
-        duplicates++;
-        diagLog.log('OPFS', `Импорт: дубль по SHA-256 пропущен ("${file.name}" = "${existing.title}")`);
-        continue;
+  if (!fileList?.length || importingFiles) return;
+  importingFiles = true;
+  const totals = { added: 0, archived: 0, duplicates: 0, failed: 0 };
+  try {
+    for (const file of Array.from(fileList)) {
+      try {
+        if (/\.zip$/i.test(file.name)) {
+          await importAlbum(file, totals);
+        } else {
+          const result = await importAudioFile(file);
+          totals[result.added ? 'added' : 'duplicates']++;
+        }
+      } catch (error) {
+        totals.failed++;
+        diagLog.log('ERROR', 'Импорт "' + file.name + '": ' + String(error));
       }
     }
-    const id = crypto.randomUUID ? crypto.randomUUID() : `imp-${Date.now()}-${Math.random()}`;
-    const { artist, title } = parseFileName(file.name);
-    await storage.saveAudioFile(file, {
-      id,
-      sha256,
-      title,
-      artist,
-      album: 'Импорт',
-      fileName: file.name,
-      mimeType: guessMimeType(file),
-      durationSec: 0,
-    });
-    added++;
+    await refreshLibrary(true);
+    const { added, archived, duplicates, failed } = totals;
+    const summary = [
+      archived ? 'Импортировано треков из архива: ' + archived : '',
+      added ? 'Импортировано треков: ' + added : '',
+      duplicates ? 'Уже в медиатеке: ' + duplicates : '',
+      failed ? 'Не удалось импортировать файлов или архивов: ' + failed : '',
+    ].filter(Boolean).join(' · ');
+    if (summary) showToast(summary, failed ? 'err' : added || archived ? 'ok' : 'info');
+  } catch (error) {
+    diagLog.log('ERROR', 'Обновление медиатеки после импорта: ' + String(error));
+    showToast('Не удалось обновить медиатеку после импорта', 'err');
+  } finally {
+    importingFiles = false;
   }
-  await refreshLibrary(true);
-  if (duplicates > 0 && added === 0) {
-    showToast(`Пропущено дублей по SHA-256: ${duplicates}`, 'info');
-  } else if (duplicates > 0) {
-    showToast(`Добавлено: ${added}, пропущено дублей (SHA-256): ${duplicates}`, 'ok');
-  } else if (added > 0) {
-    showToast(`Импортировано треков: ${added}`, 'ok');
+}
+
+async function importAlbum(file: File, totals: { archived: number; duplicates: number; failed: number }): Promise<void> {
+  const album = file.name.slice(0, -4).trim() || 'Импортированный альбом';
+  const archive = await openAlbumArchive(file);
+  if (!archive.audio.length) throw new Error('В архиве нет поддерживаемых аудиофайлов');
+  const trackIds = new Set<string>();
+  for (const entry of archive.audio) {
+    try {
+      const name = archiveFileName(entry.name);
+      const type = guessMimeType({ name, type: '' });
+      const audio = new File([await entry.getBlob(type)], name, { type });
+      const result = await importAudioFile(audio, album, () => archive.coverFor(entry));
+      trackIds.add(result.track.id);
+      totals[result.added ? 'archived' : 'duplicates']++;
+    } catch (error) {
+      totals.failed++;
+      diagLog.log('ERROR', 'Импорт "' + entry.name + '": ' + String(error));
+    }
+  }
+  if (trackIds.size) {
+    const id = crypto.randomUUID ? crypto.randomUUID() : 'pl-' + Date.now() + '-' + Math.random();
+    await storage.upsertPlaylist({ id, name: album, trackIds: [...trackIds], createdAt: Date.now() });
   }
 }
 
@@ -574,9 +622,9 @@ function renderCover(track: LocalTrack | null): string {
 
 function getLibraryTracks(): LocalTrack[] {
   const q = libraryFilter.trim().toLowerCase();
-  const visible = q
-    ? tracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q))
-    : [...tracks];
+  const visible = tracks.filter((track) => selectedArtist !== null
+    ? artistKey(track) === selectedArtist
+    : !q || track.title.toLowerCase().includes(q) || track.artist.toLowerCase().includes(q));
   const sort = librarySort;
   return visible.sort((a, b) => sort === 'recent'
     ? b.addedAt - a.addedAt
@@ -589,32 +637,76 @@ function trackCount(count: number): string {
   return `${count} трек${suffix}`;
 }
 
+function artistName(track: LocalTrack): string {
+  return track.artist.trim() || 'Неизвестный исполнитель';
+}
+
+function artistKey(track: LocalTrack): string {
+  return artistName(track).normalize('NFC').toLocaleLowerCase('ru');
+}
+
+function renderArtistCards(visible: LocalTrack[]): string {
+  const matchingKeys = new Set(visible.map(artistKey));
+  const groups = new Map<string, { first: LocalTrack; count: number }>();
+  for (const track of tracks) {
+    const key = artistKey(track);
+    if (!matchingKeys.has(key)) continue;
+    const group = groups.get(key);
+    if (group) group.count++;
+    else groups.set(key, { first: track, count: 1 });
+  }
+  const ordered = [...groups.entries()].sort(([, a], [, b]) => collator.compare(artistName(a.first), artistName(b.first)));
+  return `<div class="track-list">
+    ${ordered.map(([key, { first, count }]) => `
+      <button type="button" class="pl-card artist-card" data-artist="${esc(key)}">
+        <span class="cover">${renderCover(first)}</span>
+        <span class="track-meta">
+          <span class="track-title">${esc(artistName(first))}</span>
+          <span class="track-sub">${trackCount(count)}</span>
+        </span>
+        ${icon('back')}
+      </button>`).join('')}
+  </div>`;
+}
+
 function renderLibraryTab(): string {
+  if (selectedArtist !== null && !tracks.some((track) => artistKey(track) === selectedArtist)) selectedArtist = null;
   const visible = getLibraryTracks();
+  const artistDetail = selectedArtist !== null;
+  const artistCards = libraryView === 'artists' && !artistDetail;
 
   return `
-    <div class="page">
+    <div class="page${artistDetail ? ' artist-detail' : ''}">
+      ${artistDetail ? `
+      <div class="action-bar artist-heading">
+        <button id="btn-artist-back" class="sm">${icon('back')} Назад</button>
+        <strong>${esc(artistName(visible[0]))}</strong>
+      </div>` : `
       <button id="btn-home-open-search" class="home-search-btn" type="button">
         ${icon('search')}
         <span>Найти и скачать музыку...</span>
-      </button>
+      </button>`}
 
-      <div class="action-bar">
+      ${artistCards ? '' : `<div class="action-bar">
         <button id="btn-play-all" class="primary" ${visible.length === 0 ? 'disabled' : ''}>${icon('play')} Слушать всё</button>
         <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
-      </div>
+      </div>`}
 
-      ${tracks.length ? `
+      ${tracks.length && !artistDetail ? `
         <div class="library-tools">
           <div class="library-toolbar">
-            <span>${trackCount(visible.length)}</span>
-            <label class="sort-picker" title="${sortOptions[librarySort]}">
-              ${icon('sort')} ${librarySort === 'recent' ? 'Сортировка' : librarySort === 'title' ? 'Название' : 'Исполнитель'}
+            <div class="library-segments" role="group" aria-label="Вид медиатеки">
+              <button data-library-view="tracks" aria-pressed="${libraryView === 'tracks'}">Треки</button>
+              <button data-library-view="artists" aria-pressed="${libraryView === 'artists'}">Исполнители</button>
+            </div>
+            <span class="library-count">${trackCount(visible.length)}</span>
+            ${artistCards ? '' : `<label class="sort-picker" title="${sortOptions[librarySort]}">
+              ${icon('sort')} <span>${librarySort === 'recent' ? 'Сортировка' : librarySort === 'title' ? 'Название' : 'Исполнитель'}</span>
               <select id="lib-sort" aria-label="Сортировка">
                 ${Object.entries(sortOptions).map(([value, label]) =>
                   `<option value="${value}" ${librarySort === value ? 'selected' : ''}>${label}</option>`).join('')}
               </select>
-            </label>
+            </label>`}
             <button id="lib-filter-toggle" aria-controls="lib-filter" aria-expanded="${filterOpen}" aria-label="Фильтр по скачанным" title="Поиск по моим трекам">${icon('filter')}</button>
           </div>
           <div class="filter-panel" ${filterOpen ? '' : 'inert'}>
@@ -633,7 +725,7 @@ function renderLibraryTab(): string {
                   : 'По фильтру ничего не найдено.'
               }
             </div>`
-          : `<div class="track-list">
+          : artistCards ? renderArtistCards(visible) : `<div class="track-list">
               ${visible
                 .map((t, idx) => {
                   const isCurrent = playerState.currentTrack?.id === t.id;
@@ -1231,7 +1323,7 @@ function render(): void {
         <button class="icon-btn" id="btn-settings" title="Настройки" aria-label="Настройки">${icon('settings')}</button>
       </div>
     </header>
-    <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac" />
+    <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac,.zip,application/zip" />
 
     ${activeTab === 'library' ? renderLibraryTab() : activeTab === 'playlists' ? renderPlaylistsTab() : renderSearchTab()}
     ${renderMiniPlayer()}
@@ -1270,11 +1362,11 @@ function render(): void {
   bindDomEvents();
 }
 
-type SwipeSurface = 'sheet' | 'playlist' | 'mini';
+type SwipeSurface = 'sheet' | 'detail' | 'mini';
 
 function swipeDirection(surface: SwipeSurface, dx: number, dy: number) {
   if (surface === 'sheet') return dy > Math.abs(dx) ? 'down' : null;
-  if (surface === 'playlist') return dx > Math.abs(dy) * 1.5 ? 'right' : null;
+  if (surface === 'detail') return dx > Math.abs(dy) * 1.5 ? 'right' : null;
   if (-dy > Math.abs(dx)) return 'up';
   if (Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'left' : 'right';
   return null;
@@ -1290,7 +1382,7 @@ function dismissSheet(sheet: HTMLElement): void {
   });
 }
 
-function bindSwipe(element: HTMLElement, surface: SwipeSurface): void {
+function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => void): void {
   let start: Touch | null = null;
   let direction: ReturnType<typeof swipeDirection> = null;
 
@@ -1331,7 +1423,7 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface): void {
     if (event.cancelable) event.preventDefault();
     if (surface === 'sheet') {
       element.style.transform = `translateY(${dy}px)`;
-    } else if (surface === 'playlist') {
+    } else if (surface === 'detail') {
       element.style.transform = `translateX(${dx * 0.4}px)`;
     } else {
       const offset = direction === 'up' ? dy : dx;
@@ -1354,8 +1446,8 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface): void {
 
     if (surface === 'sheet') {
       if (dy > 90) dismissSheet(element);
-    } else if (surface === 'playlist') {
-      if (dx > 75 && selectedPlaylistId !== null) document.getElementById('btn-pl-back')?.click();
+    } else if (surface === 'detail') {
+      if (dx > 75) goBack?.();
     } else if (swipe === 'up') {
       if (-dy > 35) document.getElementById('mini-open')?.click();
     } else if (Math.abs(dx) > 55) {
@@ -1474,7 +1566,9 @@ function bindDomEvents(): void {
   bindTrackEditor();
   document.querySelectorAll<HTMLElement>('.sheet').forEach((sheet) => bindSwipe(sheet, 'sheet'));
   const playlist = document.querySelector<HTMLElement>('.playlist-detail');
-  if (playlist && selectedPlaylistId !== null) bindSwipe(playlist, 'playlist');
+  if (playlist) bindSwipe(playlist, 'detail', () => document.getElementById('btn-pl-back')?.click());
+  const artistDetail = document.querySelector<HTMLElement>('.artist-detail');
+  if (artistDetail) bindSwipe(artistDetail, 'detail', () => document.getElementById('btn-artist-back')?.click());
   const mini = document.getElementById('mini-player');
   if (mini) bindSwipe(mini, 'mini');
 
@@ -1498,11 +1592,30 @@ function bindDomEvents(): void {
     btn.addEventListener('click', () => {
       activeTab = btn.dataset.tab as TabId;
       selectedPlaylistId = null;
+      selectedArtist = null;
       render();
     });
   });
 
   // Library events
+  document.querySelectorAll<HTMLButtonElement>('[data-library-view]').forEach((button) => {
+    button.addEventListener('click', () => {
+      libraryView = button.dataset.libraryView === 'artists' ? 'artists' : 'tracks';
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-artist]').forEach((button) => {
+    button.addEventListener('click', () => {
+      selectedArtist = button.dataset.artist ?? null;
+      render();
+      window.scrollTo(0, 0);
+    });
+  });
+  document.getElementById('btn-artist-back')?.addEventListener('click', () => {
+    selectedArtist = null;
+    render();
+  });
+
   document.getElementById('btn-play-all')?.addEventListener('click', () => {
     void engine.playTracks(getLibraryTracks(), 0, false);
   });

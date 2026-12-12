@@ -260,11 +260,40 @@ input[type='file'] { display: none; }
   color: var(--muted);
   font-size: 14px;
   font-weight: 500;
+  gap: 4px;
+}
+
+.library-segments {
+  display: flex;
+  padding: 2px;
+  border-radius: 13px;
+  background: var(--surface);
+}
+
+.library-segments button {
+  min-height: 40px;
+  border-radius: 11px;
+  padding: 0 9px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.library-segments button[aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--text);
+}
+
+.library-count {
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 12px;
 }
 
 .sort-picker {
   position: relative;
-  margin-left: auto;
+  justify-content: center;
+  min-width: 44px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -292,6 +321,7 @@ input[type='file'] { display: none; }
   font-size: 18px;
   color: var(--accent);
   background: transparent;
+  flex: none;
 }
 
 #lib-filter-toggle[aria-expanded="true"] { background: var(--soft); }
@@ -478,6 +508,19 @@ input[type='file'] { display: none; }
   width: 16px;
 }
 
+.artist-card {
+  width: 100%;
+  justify-content: flex-start;
+  border: 0;
+  text-align: left;
+}
+
+.artist-card .cover { width: 54px; }
+.artist-card .track-meta span { display: block; }
+.artist-heading { align-items: center; }
+.artist-heading strong { flex: 1; font-size: 18px; }
+#btn-artist-back { color: var(--accent); }
+
 .playlist-title {
   align-items: center;
   gap: 4px;
@@ -554,13 +597,13 @@ input[type='file'] { display: none; }
 }
 
 /* Touch gestures */
-#app:has(.playlist-detail) {
+#app:has(.playlist-detail, .artist-detail) {
   display: flex;
   flex-direction: column;
   overflow-x: clip;
 }
 
-.playlist-detail {
+.playlist-detail, .artist-detail {
   flex: 1;
   touch-action: pan-y;
 }
@@ -569,7 +612,7 @@ input[type='file'] { display: none; }
   touch-action: none;
 }
 
-.sheet, .playlist-detail, .mini-player {
+.sheet, .playlist-detail, .artist-detail, .mini-player {
   transition: transform .38s cubic-bezier(.22, 1.32, .36, 1);
 }
 
@@ -983,6 +1026,10 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.32); }
 .opening .sheet { animation: slide-up .36s cubic-bezier(.18,.84,.24,1); }
 .toast.opening { animation: toast-in .28s cubic-bezier(.2,.9,.28,1.2); }
 .icon-loading { animation: spin .8s linear infinite; }
+
+@media (max-width: 520px) {
+  .sort-picker > span { display: none; }
+}
 
 @media (max-width: 370px) {
   .topbar-actions { gap: 2px; }
