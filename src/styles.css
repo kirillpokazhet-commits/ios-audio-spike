@@ -444,6 +444,8 @@ input[type='file'] { display: none; }
 /* Library and playlists */
 #library-results { display: contents; }
 .empty-state > button { display: flex; margin: 16px auto 0; color: var(--accent); }
+#search-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#search-error > button { flex-shrink: 0; color: var(--text); }
 .track-meta[role="button"] { cursor: pointer; }
 .track-meta[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
