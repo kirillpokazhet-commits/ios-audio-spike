@@ -97,7 +97,8 @@ let searchQuery = '';
 let searchResults: ExternalTrackCandidate[] = [];
 let isSearching = false;
 let searchError: string | null = null;
-let downloadProgressMap = new Map<string, string>();
+const downloads = new Map<string, AbortController>();
+const downloadProgressMap = new Map<string, string>();
 
 let playlistModalTrackId: string | null = null;
 let trackMenuId: string | null = null;
@@ -300,7 +301,7 @@ function loadConfig(): SourceConfig {
       const isOldTempTunnel = savedRelay.includes('trycloudflare.com') || savedRelay.includes('lhr.life');
       cfg = {
         relayUrl: !savedRelay || isOldTempTunnel ? DEFAULT_RELAY_URL : savedRelay,
-        relayToken: parsed.relayToken || '',
+        relayToken: !savedRelay || isOldTempTunnel ? '' : parsed.relayToken || '',
         imusicOrigin: parsed.imusicOrigin || 'https://two.imusic.fm',
       };
       if (isOldTempTunnel || !savedRelay) saveConfig(cfg);
@@ -414,6 +415,7 @@ let importingFiles = false;
 
 async function handleImportFiles(fileList: FileList | null): Promise<void> {
   if (!fileList?.length || importingFiles) return;
+  if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
   importingFiles = true;
   const totals = { added: 0, archived: 0, duplicates: 0, failed: 0 };
   try {
@@ -681,13 +683,20 @@ async function saveCandidate(candidate: ExternalTrackCandidate): Promise<void> {
 }
 
 async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promise<void> {
-  if (downloadProgressMap.has(candidate.id)) return;
+  if (downloadProgressMap.has(candidate.id)) {
+    downloads.get(candidate.id)?.abort();
+    return;
+  }
+  if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
+  if (downloadProgressMap.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
   const local = findLocalBySourceId(candidate.id);
   if (local && isDownloaded(local)) return;
   const provider = providers.find((p) => p.id === candidate.sourceId);
   if (!provider) return showToast('Источник трека недоступен', 'err');
 
   searchError = null;
+  const controller = new AbortController();
+  downloads.set(candidate.id, controller);
   downloadProgressMap.set(candidate.id, '0%');
   render();
 
@@ -696,9 +705,17 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
       const label = p.percent !== null ? `${p.percent}%` : formatBytes(p.loadedBytes);
       downloadProgressMap.set(candidate.id, label);
       document.querySelectorAll(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
-        btn.textContent = label;
+        btn.textContent = label + ' ×';
       });
-    }, local?.id);
+    }, local?.id, controller.signal, () => {
+      downloads.delete(candidate.id);
+      downloadProgressMap.set(candidate.id, 'Запись…');
+      document.querySelectorAll<HTMLButtonElement>(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
+        btn.disabled = true;
+        btn.textContent = 'Запись…';
+        btn.setAttribute('aria-label', 'Сохранение трека');
+      });
+    });
     if (previewCandidate?.id === candidate.id) stopPreview();
     downloadProgressMap.delete(candidate.id);
     await refreshLibrary(true);
@@ -707,6 +724,11 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
     }
   } catch (err) {
     downloadProgressMap.delete(candidate.id);
+    downloads.delete(candidate.id);
+    if (controller.signal.aborted) {
+      render();
+      return showToast('Загрузка отменена');
+    }
     const message = `Не удалось скачать "${candidate.title}": ${storageError(err)}`;
     diagLog.log('ERROR', message);
     render();
@@ -786,8 +808,10 @@ function renderCover(track: LocalTrack | ExternalTrackCandidate | null): string 
 
 function downloadButton(id: string, withLabel = false): string {
   const progress = downloadProgressMap.get(id);
-  return `<button class="sm primary" data-dl-id="${esc(id)}" title="Скачать" aria-label="Скачать" ${progress ? 'disabled' : ''}>
-    ${progress ? esc(progress) : icon('download') + (withLabel ? ' Скачать' : '')}
+  const cancel = downloads.has(id);
+  const label = cancel ? 'Отменить загрузку' : progress || 'Скачать';
+  return `<button class="sm primary" data-dl-id="${esc(id)}" title="${esc(label)}" aria-label="${esc(label)}" ${progress && !cancel ? 'disabled' : ''}>
+    ${progress ? esc(progress) + (cancel ? ' ×' : '') : icon('download') + (withLabel ? ' Скачать' : '')}
   </button>`;
 }
 
@@ -1709,6 +1733,7 @@ function renderPlaylistPickerModal(): string {
 
 async function updateApp(): Promise<void> {
   if (updatingApp || backupBusy) return;
+  if (importingFiles || downloadProgressMap.size || backupParts.length) return showToast('Завершите загрузки, импорт или экспорт перед обновлением');
   updatingApp = true;
   render();
   try {
@@ -1748,7 +1773,7 @@ function formatLog(): string {
 
 function renderSettingsModal(): string {
   if (!showSettings) return '';
-  const busy = backupBusy || updatingApp;
+  const busy = backupBusy || updatingApp || importingFiles || downloadProgressMap.size > 0;
   const logText = formatLog();
 
   return `
@@ -1768,7 +1793,8 @@ function renderSettingsModal(): string {
           <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay):</label>
           <input id="cfg-relay" class="text-input" type="url" placeholder="https://personal-music-relay.yourname.workers.dev" value="${esc(sourceConfig.relayUrl)}" />
           <label style="font-size:13px;color:var(--muted)">Личный токен доступа (опционально):</label>
-          <input id="cfg-token" class="text-input" type="password" placeholder="Если задан PERSONAL_TOKEN в Worker" value="${esc(sourceConfig.relayToken)}" />
+          <input id="cfg-token" class="text-input" type="password" placeholder="${sourceConfig.relayToken ? 'Токен сохранён' : 'Если задан PERSONAL_TOKEN в Worker'}" autocomplete="off" data-configured="${Boolean(sourceConfig.relayToken)}" />
+          ${sourceConfig.relayToken ? '<label><input type="checkbox" id="cfg-forget" /> Удалить сохранённый токен</label>' : ''}
           <label style="font-size:13px;color:var(--muted)">Домен-зеркало iMusic:</label>
           <input id="cfg-origin" class="text-input" type="url" value="${esc(sourceConfig.imusicOrigin)}" />
           <button id="cfg-save" class="primary">Сохранить настройки</button>
@@ -2525,8 +2551,22 @@ function bindDomEvents(): void {
     const origin = (document.getElementById('cfg-origin') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || 'https://two.imusic.fm';
     collectionCache.clear();
     collection = null;
-    sourceConfig = { relayUrl: relay, relayToken: token, imusicOrigin: origin };
-    saveConfig(sourceConfig);
+    const forget = document.querySelector<HTMLInputElement>('#cfg-forget')?.checked;
+    const changed = relay !== sourceConfig.relayUrl;
+    try {
+      if (relay) {
+        const url = new URL(relay);
+        if ((url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) ||
+            url.username || url.password || url.search || url.hash) throw new Error();
+      }
+    } catch {
+      return showToast('Проверьте HTTPS-адрес Relay', 'err');
+    }
+    sourceConfig = { relayUrl: relay, relayToken: forget ? '' : token || (changed ? '' : sourceConfig.relayToken), imusicOrigin: origin };
+    if (!saveConfig(sourceConfig)) showToast('Настройки действуют только до перезагрузки', 'err');
+    if (changed || forget) {
+      try { clearRememberedAuth(); } catch { showToast('Не удалось сбросить сохранённый вход', 'err'); }
+    }
     showSettings = false;
     render();
   });
@@ -2677,6 +2717,7 @@ function enterLibrary(token?: string): void {
 
 function lockApp(): void {
   authPhase = 'locked';
+  for (const controller of downloads.values()) controller.abort();
   backupParts = [];
   sharedParts.clear();
   backupIssues = [];
@@ -2760,16 +2801,16 @@ function renderLock(message = ''): void {
 
 async function startApp(): Promise<void> {
   const urlToken = takeUrlToken();
-  if (rememberedAuth) {
-    enterLibrary();
-    return;
-  }
   registerSW({
     immediate: true,
     onOfflineReady() {
       diagLog.log('SYSTEM', 'PWA готова к офлайн-работе');
     },
   });
+  if (rememberedAuth) {
+    enterLibrary();
+    return;
+  }
   renderLock();
   const relay = sourceConfig.relayUrl || DEFAULT_RELAY_URL;
   let message = '';
