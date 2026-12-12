@@ -150,3 +150,63 @@ test('buffering, failure, retry, end without repeat release the session', async 
   assert.equal(actions.play, null);
   assert.equal(navigator.audioSession.type, 'auto');
 });
+
+const { PlaybackPersistence } = require('../src/adapters/pwa/PlaybackPersistence.ts');
+
+function memoryStorage() {
+  const data = new Map();
+  global.localStorage = {
+    setItem: (k, v) => data.set(k, v),
+    getItem: (k) => data.get(k) ?? null,
+    removeItem: (k) => data.delete(k),
+  };
+  return data;
+}
+
+test('reload preserves selected occurrence, order and position without autoplay', async () => {
+  const data = memoryStorage();
+  const a = track('a'), b = track('b');
+  const {engine, audio} = setup();
+  const store = new PlaybackPersistence(engine);
+  store.restore([]);
+  await engine.playTracks([a, b, a], 2);
+  engine.setShuffle(true);
+  engine.setRepeat('one');
+  engine.setTransitionMode('ended');
+  audio.currentTime = 42;
+  engine.pause();
+  store.save(engine.getState(), true);
+  const next = setup();
+  const restored = new PlaybackPersistence(next.engine);
+  assert.equal(restored.restore([a,b]), true);
+  assert.deepEqual(next.engine.queueSnapshot(true), engine.queueSnapshot(true));
+  assert.equal(next.audio.starts, 0);
+  assert.equal(next.engine.getState().status, 'paused');
+  next.engine.setShuffle(false);
+  assert.equal(next.engine.getState().currentIndex, 2);
+  await next.engine.togglePlayPause();
+  assert.equal(next.audio.currentTime, 42);
+  const filtered = setup();
+  new PlaybackPersistence(filtered.engine).restore([a, track('b', false)]);
+  assert.deepEqual(filtered.engine.getQueue().map(t => t.id), ['a','a']);
+  const missing = setup();
+  new PlaybackPersistence(missing.engine).restore([b]);
+  assert.equal(missing.engine.getState().currentTrack, null);
+  restored.clear();
+  assert.ok(!data.has('gem_music_queue_v1'));
+  assert.ok(!data.has('gem_music_position_v1'));
+  engine.stop();
+  next.engine.stop();
+});
+
+test('damaged queue and full localStorage do not block playback', async () => {
+  const data = memoryStorage();
+  const {engine} = setup();
+  const store = new PlaybackPersistence(engine);
+  data.set('gem_music_queue_v1', '{');
+  assert.equal(store.restore([]), false);
+  localStorage.setItem = () => { throw new DOMException('Full','QuotaExceededError'); };
+  engine.subscribe(state => store.save(state, false));
+  await engine.playTracks([track('a',false)]);
+  assert.equal(engine.getState().status, 'playing');
+});

@@ -5,6 +5,7 @@ import type { LocalTrack, PlaybackStatus, PlayerStateSnapshot, RepeatMode, Trans
 import { diagLog } from '../../core/logger';
 import { getOfflineArtworkUrl } from './artworkGenerator';
 
+import type { SavedQueue, decodeQueue } from './PlaybackPersistence';
 import { PlaybackCoordinator } from './PlaybackCoordinator';
 
 const PRE_END_THRESHOLD_SEC = 0.45;
@@ -40,6 +41,9 @@ export class Html5AudioEngine implements IAudioEnginePort {
   private attached?: LocalTrack;
   private resumeAt = 0;
   private metadataVersion = 0;
+
+  private revision = 0;
+  get queueRevision(): number { return this.revision; }
 
   private listeners = new Set<PlayerStateListener>();
 
@@ -306,7 +310,35 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.queueChanged();
   }
 
+  queueSnapshot(downloadsOnly: boolean): SavedQueue {
+    const index = new Map(this.originalQueue.map((track, i) => [track, i]));
+    return {
+      ids: this.originalQueue.map((t) => t.id),
+      order: this.activeQueue.map((t) => index.get(t)!),
+      currentIndex: this.currentIndex, shuffle: this.shuffle, repeat: this.repeat,
+      transitionMode: this.transitionMode, downloadsOnly,
+    };
+  }
+
+  restoreQueue(saved: SavedQueue, queue: NonNullable<ReturnType<typeof decodeQueue>>, seconds: number): void {
+    if (this.intent !== 'stop') return;
+    this.originalQueue = queue.original;
+    this.activeQueue = queue.active;
+    this.currentIndex = queue.currentIndex;
+    this.shuffle = saved.shuffle;
+    this.repeat = saved.repeat;
+    this.transitionMode = saved.transitionMode;
+    if (this.current) {
+      this.resumeAt = seconds;
+      this.intent = 'pause';
+      this.status = 'paused';
+    }
+    this.revision++;
+    this.notify();
+  }
+
   private queueChanged(): void {
+    this.revision++;
     void this.preloadNextTrack();
     this.notify();
   }
@@ -386,16 +418,19 @@ export class Html5AudioEngine implements IAudioEnginePort {
   cycleRepeat(): void {
     const order: RepeatMode[] = ['all', 'one', 'off'];
     const idx = order.indexOf(this.repeat);
+    this.revision++;
     this.repeat = order[(idx + 1) % order.length];
     this.notify();
   }
 
   setRepeat(mode: RepeatMode): void {
+    this.revision++;
     this.repeat = mode;
     this.notify();
   }
 
   setTransitionMode(mode: TransitionMode): void {
+    this.revision++;
     this.transitionMode = mode;
     diagLog.log('AUDIO', `Режим перехода: ${mode}`);
     this.notify();
@@ -417,6 +452,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.status = 'loading';
     this.errorMessage = null;
     this.currentIndex = index;
+    this.revision++;
     this.resumeAt = position;
     this.attached = undefined;
     this.claimSession();
@@ -510,6 +546,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
   seekTo(seconds: number): void {
     if (!Number.isFinite(seconds) || !this.current) return;
+    if (this.intent === 'pause') this.revision++;
     this.resumeAt = Math.max(0, seconds);
     if (this.attached === this.current) {
       if (this.resumeAt === 0 && this.audio.readyState) this.audio.currentTime = 0;
@@ -521,6 +558,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
   stop(): void {
     this.intent = 'stop';
+    this.revision++;
     this.playVersion++;
     this.metadataVersion++;
     this.isTransitioning = false;

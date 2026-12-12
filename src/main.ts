@@ -2,6 +2,7 @@ import imusicCatalog from '../relay/collections.json';
 import './styles.css';
 import { registerSW } from 'virtual:pwa-register';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
+import { PlaybackPersistence } from './adapters/pwa/PlaybackPersistence';
 import { PlaybackCoordinator } from './adapters/pwa/PlaybackCoordinator';
 import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
@@ -47,6 +48,7 @@ const storage = new OpfsStorageAdapter();
 const playback = new PlaybackCoordinator();
 const engine = new Html5AudioEngine(storage, resolveRemoteStreamUrl, playback);
 
+const persistence = new PlaybackPersistence(engine);
 const imusic = new ImusicProvider();
 const audius = new AudiusProvider();
 const providers: ISourceProvider[] = [
@@ -2647,6 +2649,15 @@ function updateProgressDomOnly(state: PlayerStateSnapshot): void {
   if (durEl) durEl.textContent = formatTime(state.duration);
 }
 
+function flushPlayback(): void {
+  if (authPhase === 'open') persistence.save(engine.getState(), playingDownloads, true);
+}
+
+window.addEventListener('pagehide', flushPlayback);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushPlayback();
+});
+
 engine.subscribe((state) => {
   if (authPhase !== 'open') {
     playerState = state;
@@ -2655,6 +2666,7 @@ engine.subscribe((state) => {
   }
   const prev = playerState;
   playerState = state;
+  persistence.save(state, playingDownloads);
   if (state.status === 'error' && prev.status !== 'error' && state.errorMessage) {
     showToast(state.errorMessage, 'err');
   }
@@ -2695,7 +2707,10 @@ diagLog.subscribe((entries) => {
 
 async function bootstrap(): Promise<void> {
   quota = await storage.init();
-  await refreshLibrary(true);
+  await refreshLibrary();
+  if (authPhase !== 'open') return;
+  playingDownloads = persistence.restore(tracks);
+  if (tracks.length && !engine.getState().queueLength) engine.setQueue(tracks);
   if (tracks.length > 0) {
     activeTab = 'library';
     render();
@@ -2750,6 +2765,7 @@ function lockApp(): void {
   syncLyrics = null;
   stopPreview();
   engine.stop();
+  persistence.clear();
   try {
     clearRememberedAuth();
   } catch {
