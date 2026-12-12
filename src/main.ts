@@ -2,7 +2,8 @@ import imusicCatalog from '../relay/collections.json';
 import './styles.css';
 import { registerSW } from 'virtual:pwa-register';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
-import { Html5AudioEngine, setPlaybackActions } from './adapters/pwa/Html5AudioEngine';
+import { PlaybackCoordinator } from './adapters/pwa/PlaybackCoordinator';
+import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
 import { ImusicProvider } from './core/sources/ImusicProvider';
 import { YouTubeProvider } from './core/sources/YouTubeProvider';
@@ -43,7 +44,8 @@ let authPhase: 'checking' | 'locked' | 'open' = rememberedAuth ? 'open' : 'check
 let libraryStarted = false;
 
 const storage = new OpfsStorageAdapter();
-const engine = new Html5AudioEngine(storage, resolveRemoteStreamUrl);
+const playback = new PlaybackCoordinator();
+const engine = new Html5AudioEngine(storage, resolveRemoteStreamUrl, playback);
 
 const imusic = new ImusicProvider();
 const audius = new AudiusProvider();
@@ -155,7 +157,7 @@ function stopPreview(): void {
   previewAudio.pause();
   previewAudio.removeAttribute('src');
   previewAudio.load();
-  engine.setPreviewActive(false);
+  if (playback.release('preview')) engine.restoreSession();
   syncPlaybackDom();
 }
 
@@ -175,6 +177,7 @@ function updatePreviewProgress(): void {
   if (!previewCandidate) return;
   const duration = Number.isFinite(previewAudio.duration) && previewAudio.duration > 0
     ? previewAudio.duration : previewCandidate.durationSec;
+  playback.position('preview', previewAudio);
   const position = previewAudio.currentTime;
   const elapsed = formatTime(position);
   const total = duration ? formatTime(duration) : '–:––';
@@ -194,34 +197,29 @@ function updatePreviewProgress(): void {
 
 function pausePreview(): void {
   previewVersion++;
+  previewState = 'paused';
   previewAudio.pause();
+  playback.state('preview', 'paused');
+  playback.position('preview', previewAudio, true);
+  syncPlaybackDom();
 }
 
 function bindPreviewSession(): void {
-  if (!previewCandidate || previewAudio.paused || !('mediaSession' in navigator)) return;
-  setPlaybackActions({
-    play: () => { if (previewAudio.paused) void playPreview(); },
-    pause: pausePreview,
-    previoustrack: previewPrev,
-    nexttrack: previewNext,
-    seekto: ({ seekTime }) => { if (seekTime !== undefined) seekPreview(seekTime); },
-  });
-  navigator.mediaSession.playbackState = 'playing';
+  if (!previewCandidate || previewAudio.paused || previewState === 'paused') return;
+  playback.bind('preview');
+  playback.state('preview', 'playing');
+  playback.position('preview', previewAudio, true);
 }
 
-function updatePreviewMetadata(candidate: ExternalTrackCandidate): void {
-  if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
-  try {
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: candidate.title,
-      artist: candidate.artist,
-      album: candidate.album || 'Превью',
-      artwork: candidate.coverUrl ? [{ src: candidate.coverUrl }] : [],
-    });
-  } catch {
-    // Некорректный адрес обложки не должен прерывать звук.
-    navigator.mediaSession.metadata = null;
-  }
+previewAudio.addEventListener('play', () => {
+  if (previewState === 'paused' || !playback.owns('preview') || playback.interrupted) previewAudio.pause();
+});
+for (const event of ['waiting', 'stalled']) {
+  previewAudio.addEventListener(event, () => {
+    if (!previewCandidate || previewAudio.paused || (event === 'stalled' && previewAudio.readyState >= 3)) return;
+    previewState = 'loading';
+    syncPlaybackDom();
+  });
 }
 
 for (const event of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked']) {
@@ -229,7 +227,7 @@ for (const event of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked']
 }
 
 previewAudio.addEventListener('playing', () => {
-  if (!previewCandidate || previewAudio.paused) return;
+  if (!previewCandidate || previewAudio.paused || previewState === 'paused' || !playback.owns('preview')) return;
   previewState = 'playing';
   bindPreviewSession();
   syncPlaybackDom();
@@ -237,11 +235,11 @@ previewAudio.addEventListener('playing', () => {
 previewAudio.addEventListener('pause', () => {
   if (!previewCandidate || !previewAudio.paused || previewAudio.ended) return;
   previewState = 'paused';
-  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  playback.state('preview', 'paused');
   syncPlaybackDom();
 });
 previewAudio.addEventListener('ended', () => {
-  if (!previewAudio.ended || !previewCandidate) return;
+  if (!previewAudio.ended || !previewCandidate || previewState === 'paused') return;
   if (previewIndex + 1 < previewQueue.length) previewNext();
   else stopPreview();
 });
@@ -264,10 +262,16 @@ function togglePreview(): void {
 
 async function playPreview(index = previewIndex, restart = false): Promise<void> {
   const candidate = previewQueue[index];
-  if (!candidate) return;
+  if (!candidate || playback.interrupted) return;
   const version = ++previewVersion;
   try {
-    if (!previewCandidate) engine.setPreviewActive(true);
+    playback.claim('preview', {
+      play: () => { if (previewState === 'paused') void playPreview(); },
+      pause: pausePreview,
+      previoustrack: previewPrev,
+      nexttrack: previewNext,
+      seekto: ({ seekTime }) => { if (seekTime !== undefined) seekPreview(seekTime); },
+    }, stopPreview);
     if (candidate.id !== previewCandidate?.id) {
       previewCandidate = candidate;
       previewIndex = index;
@@ -275,11 +279,15 @@ async function playPreview(index = previewIndex, restart = false): Promise<void>
       if (!provider) return previewFailed();
       previewAudio.src = provider.buildDownloadRequestUrl(candidate, sourceConfig);
       previewAudio.load();
-      updatePreviewMetadata(candidate);
+
       if (showNowPlaying) syncNowPlayingTrack();
     } else if (restart || previewAudio.ended) {
       previewAudio.currentTime = 0;
     }
+    playback.metadata('preview', {
+      title: candidate.title, artist: candidate.artist, album: candidate.album || 'Превью',
+      artwork: candidate.coverUrl ? [{ src: candidate.coverUrl }] : [],
+    });
     previewState = 'loading';
     syncPlaybackDom();
     await previewAudio.play();
@@ -716,7 +724,6 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
         btn.setAttribute('aria-label', 'Сохранение трека');
       });
     });
-    if (previewCandidate?.id === candidate.id) stopPreview();
     downloadProgressMap.delete(candidate.id);
     await refreshLibrary(true);
     if (result.duplicate) {
@@ -1210,6 +1217,7 @@ function updatePlayButton(button: HTMLElement | null, playing: boolean, label: s
   if (!button) return;
   const glyph = loading ? 'loading' : playing ? 'pause' : 'play';
   if (!button.querySelector('.icon-' + glyph)) button.innerHTML = icon(glyph);
+  button.setAttribute('aria-busy', String(loading));
   button.setAttribute('aria-label', label);
   button.title = label;
 }
@@ -1276,8 +1284,19 @@ function createMiniPlayer(preview: boolean): HTMLElement {
     bindSwipe(sheet, 'sheet');
     bindNowPlaying();
     if (preview) updatePreviewProgress();
+    syncPlaybackDom();
   });
   return mini;
+}
+
+function loadingAudio(): boolean {
+  return previewCandidate ? previewState === 'loading' : playerState.status === 'loading';
+}
+
+function playbackLabel(playing: boolean): string {
+  if (loadingAudio()) return 'Загрузка. Поставить на паузу';
+  if (!previewCandidate && playerState.status === 'error') return 'Повторить воспроизведение';
+  return playing ? 'Пауза' : 'Воспроизвести';
 }
 
 function syncMiniPlayer(): void {
@@ -1295,12 +1314,12 @@ function syncMiniPlayer(): void {
   const title = mini.querySelector<HTMLElement>('.track-title')!;
   const artist = mini.querySelector<HTMLElement>('.track-sub')!;
   if (title.textContent !== current.title) title.textContent = current.title;
-  if (artist.textContent !== current.artist) artist.textContent = current.artist;
+  const subtitle = !previewCandidate && playerState.status === 'error'
+    ? 'Ошибка · нажмите ▶ для повтора' : current.artist;
+  if (artist.textContent !== subtitle) artist.textContent = subtitle;
   updateCover(mini.querySelector('.cover')!, currentCoverUrl(current));
   const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
-  const label = previewCandidate ? (playing ? 'Пауза превью' : 'Продолжить превью')
-    : (playing ? 'Пауза' : 'Воспроизвести');
-  updatePlayButton(mini.querySelector('#mini-play'), playing, label);
+  updatePlayButton(mini.querySelector('#mini-play'), playing, playbackLabel(playing), loadingAudio());
   if (previewCandidate) updatePreviewProgress();
   else updateProgressDomOnly(playerState);
 }
@@ -1315,7 +1334,7 @@ function syncPlaybackDom(): void {
     const current = button.dataset.playLocalId === activeId;
     button.closest('.track-row')?.classList.toggle('playing', current);
     const playing = current && playerState.status === 'playing';
-    updatePlayButton(button, playing, playing ? 'Пауза' : 'Воспроизвести');
+    updatePlayButton(button, playing, current ? playbackLabel(playing) : 'Воспроизвести', current && loadingAudio());
   });
   document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach((button) => {
     const selected = button.dataset.previewId === previewCandidate?.id;
@@ -1326,7 +1345,7 @@ function syncPlaybackDom(): void {
   });
   syncMiniPlayer();
   const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
-  updatePlayButton(document.getElementById('np-play'), playing, playing ? 'Пауза' : 'Воспроизвести');
+  updatePlayButton(document.getElementById('np-play'), playing, playbackLabel(playing), loadingAudio());
 }
 
 function applyNowPlayingBackground(sheet: HTMLElement): void {
@@ -2010,9 +2029,8 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => v
       if (-dy > 35) document.getElementById('mini-open')?.click();
     } else if (swipe === 'down') {
       if (dy > 45) {
-        // Закрываем и приостановленный плеер, чтобы под превью не появилась вторая плашка.
-        if (playerState.currentTrack) engine.stop();
         if (previewCandidate) stopPreview();
+        else engine.stop();
       }
     } else if (Math.abs(dx) > 55) {
       if (previewCandidate) {
@@ -2637,7 +2655,6 @@ engine.subscribe((state) => {
   }
   const prev = playerState;
   playerState = state;
-  if ((state.status === 'loading' || state.status === 'playing') && prev.status !== state.status && previewCandidate) stopPreview();
   if (state.status === 'error' && prev.status !== 'error' && state.errorMessage) {
     showToast(state.errorMessage, 'err');
   }
