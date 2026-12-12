@@ -158,6 +158,10 @@ export default {
       }
     }
 
+    if (reqUrl.pathname === '/api/auth/verify') {
+      return Response.json({ ok: true, authRequired: Boolean(expectedToken) }, { headers: CORS_HEADERS });
+    }
+
     if (reqUrl.pathname === '/api/imusic/search') {
       const q = (reqUrl.searchParams.get('q') || '').trim();
       if (!q) return Response.json({ tracks: [] }, { headers: CORS_HEADERS });

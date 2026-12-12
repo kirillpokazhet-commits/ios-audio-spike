@@ -249,6 +249,12 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (reqUrl.pathname === '/api/auth/verify') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true, authRequired: Boolean(expectedToken) }));
+    return;
+  }
+
   // --- 1. iMusic Search ---
   if (reqUrl.pathname === '/api/imusic/search') {
     const q = (reqUrl.searchParams.get('q') || '').trim();
