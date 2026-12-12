@@ -158,6 +158,13 @@ export class OpfsStorageAdapter implements IStoragePort {
     return { usageBytes, quotaBytes, persisted, opfsSupported };
   }
 
+  librarySnapshot() {
+    return this.db.transaction('r', this.db.tracks, this.db.playlists, async () => ({
+      tracks: await this.listTracks(),
+      playlists: await this.listPlaylists(),
+    }));
+  }
+
   async listTracks(): Promise<LocalTrack[]> {
     return this.db.tracks.orderBy('addedAt').reverse().toArray();
   }

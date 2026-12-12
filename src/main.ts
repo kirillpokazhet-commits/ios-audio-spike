@@ -26,8 +26,9 @@ import { remoteCandidate } from './core/sources/remoteTrack';
 import { isDownloaded } from './core/types';
 import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsService';
 import { storageError } from './core/storageError';
+import { libraryRefresh } from './core/libraryRefresh';
 import { computeBlobSha256 } from './core/hash';
-import { checkAuthRequired, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
+import { localAccess, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
 import { cleanTag, readAudioTags } from './core/import/tagReader';
 import { archiveFileName, openAlbumArchive } from './core/import/albumArchive';
 import {
@@ -360,17 +361,20 @@ function parseFileName(fileName: string): { artist: string; title: string } {
   return { artist: 'Локальный файл', title: base };
 }
 
-async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
+const refreshLibrary = libraryRefresh(async () => {
+  const [library, space] = await Promise.all([storage.librarySnapshot(), storage.getQuotaInfo()]);
+  return { ...library, space };
+}, (snapshot, syncQueueIfIdle) => {
   integrityReport = null;
   const previous = tracksById;
-  tracks = await storage.listTracks();
+  tracks = snapshot.tracks;
   tracksById = new Map(tracks.map((t) => [t.id, t]));
   tracksBySource = new Map();
   for (const track of tracks) {
     if (track.sourceTrackId && !tracksBySource.has(track.sourceTrackId)) tracksBySource.set(track.sourceTrackId, track);
   }
-  playlists = await storage.listPlaylists();
-  quota = await storage.getQuotaInfo();
+  playlists = snapshot.playlists;
+  quota = snapshot.space;
 
   for (const t of tracks) {
     const old = previous.get(t.id);
@@ -385,7 +389,7 @@ async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
     engine.setQueue(tracks);
   }
   render();
-}
+});
 
 async function importAudioFile(file: File, album = 'Импорт', getCover?: () => Promise<Blob | undefined>) {
   const sha256 = await computeBlobSha256(file);
@@ -2669,8 +2673,10 @@ async function startApp(): Promise<void> {
   const relay = sourceConfig.relayUrl || DEFAULT_RELAY_URL;
   let message = '';
   try {
-    if (!await checkAuthRequired(relay)) {
+    const access = await localAccess(relay);
+    if (access !== 'protected') {
       enterLibrary();
+      if (access === 'offline') showToast('Нет связи с источником. Скачанная музыка доступна.');
       return;
     }
     if (urlToken) {
