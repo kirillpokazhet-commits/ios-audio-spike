@@ -247,6 +247,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.session.metadata('library', data);
     try {
       const cover = await this.storage.getTrackCoverUrl(track);
+      if (version !== this.metadataVersion || !this.session.owns('library')) return;
       const src = cover || await getOfflineArtworkUrl(track.id, index, track.title);
       if (version !== this.metadataVersion || track !== this.current || !src) return;
       this.session.metadata('library', { ...data, artwork: [{ src }] });

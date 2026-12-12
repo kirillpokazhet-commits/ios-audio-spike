@@ -2,6 +2,7 @@ import imusicCatalog from '../relay/collections.json';
 import './styles.css';
 import { registerSW } from 'virtual:pwa-register';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
+import { clearOfflineArtwork } from './adapters/pwa/artworkGenerator';
 import { PlaybackPersistence } from './adapters/pwa/PlaybackPersistence';
 import { PlaybackCoordinator } from './adapters/pwa/PlaybackCoordinator';
 import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
@@ -76,7 +77,7 @@ let selectedProviderId = 'all';
 
 let tracks: LocalTrack[] = [];
 let playlists: Playlist[] = [];
-let coverUrls = new Map<string, string>();
+let tracksById = new Map<string, LocalTrack>();
 const coverColors = new Map<string, string>();
 let quota: StorageQuotaInfo = { usageBytes: 0, quotaBytes: 0, persisted: false, opfsSupported: false };
 let playerState: PlayerStateSnapshot = engine.getState();
@@ -377,20 +378,18 @@ function parseFileName(fileName: string): { artist: string; title: string } {
 
 async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
   integrityReport = null;
-  const previous = new Map(tracks.map((t) => [t.id, t.opfsPath]));
+  const previous = tracksById;
   tracks = await storage.listTracks();
+  tracksById = new Map(tracks.map((t) => [t.id, t]));
   playlists = await storage.listPlaylists();
   quota = await storage.getQuotaInfo();
 
   for (const t of tracks) {
-    if (previous.has(t.id) && previous.get(t.id) !== t.opfsPath) {
-      coverUrls.delete(t.id);
+    const old = previous.get(t.id);
+    if (old && (old.opfsPath !== t.opfsPath || old.coverOpfsPath !== t.coverOpfsPath)) {
+      storage.covers.delete(t.id);
       coverColors.delete(t.id);
       engine.syncTrackMetadata(t);
-    }
-    if (t.coverOpfsPath && !coverUrls.has(t.id)) {
-      const url = await storage.getTrackCoverUrl(t);
-      if (url) coverUrls.set(t.id, url);
     }
   }
 
@@ -802,15 +801,50 @@ function icon(name: keyof typeof icons): string {
 }
 
 function trackCoverUrl(track: LocalTrack): string | undefined {
-  return isDownloaded(track) ? coverUrls.get(track.id) : track.remoteCoverUrl;
+  return isDownloaded(track) ? storage.covers.peek(track.id) : track.remoteCoverUrl;
 }
 
 function currentCoverUrl(track: LocalTrack | ExternalTrackCandidate): string | undefined {
   return 'coverUrl' in track ? track.coverUrl : trackCoverUrl(track);
 }
 
-function renderCover(track: LocalTrack | ExternalTrackCandidate | null): string {
+const visibleCovers = new WeakSet<HTMLImageElement>();
+
+function loadListCover(image: HTMLImageElement): void {
+  const track = tracksById.get(image.dataset.localCover!);
+  if (!track || !image.isConnected) return;
+  visibleCovers.add(image);
+  void storage.getTrackCoverUrl(track).catch(() => null).then((url) => {
+    if (!image.isConnected || !visibleCovers.has(image)) return;
+    if (url && url === storage.covers.peek(track.id)) image.src = url;
+    else if (!url) updateCover(image.parentElement!, undefined);
+  });
+}
+
+const coverObserver = typeof IntersectionObserver === 'undefined' ? null :
+  new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const image = entry.target as HTMLImageElement;
+      if (entry.isIntersecting) loadListCover(image);
+      else {
+        visibleCovers.delete(image);
+        image.removeAttribute('src');
+      }
+    }
+  }, { rootMargin: '200px' });
+
+function observeCovers(root: ParentNode): void {
+  root.querySelectorAll<HTMLImageElement>('img[data-local-cover]').forEach((image) => {
+    if (coverObserver) coverObserver.observe(image);
+    else loadListCover(image);
+  });
+}
+
+function renderCover(track: LocalTrack | ExternalTrackCandidate | null, player = false): string {
   if (!track) return icon('note');
+  if (!player && 'opfsPath' in track && isDownloaded(track) && track.coverOpfsPath) {
+    return `<img data-local-cover="${esc(track.id)}" alt="" />`;
+  }
   const url = currentCoverUrl(track);
   return url ? `<img src="${esc(url)}" alt="" loading="lazy" />` : icon('note');
 }
@@ -1319,7 +1353,20 @@ function syncMiniPlayer(): void {
   const subtitle = !previewCandidate && playerState.status === 'error'
     ? 'Ошибка · нажмите ▶ для повтора' : current.artist;
   if (artist.textContent !== subtitle) artist.textContent = subtitle;
-  updateCover(mini.querySelector('.cover')!, currentCoverUrl(current));
+  const url = currentCoverUrl(current);
+  updateCover(mini.querySelector('.cover')!, url);
+  if (!url && 'opfsPath' in current && current.coverOpfsPath && isDownloaded(current)) {
+    void storage.getTrackCoverUrl(current).then((src) => {
+      if (!src || previewCandidate || playerState.currentTrack !== current ||
+          src !== storage.covers.peek(current.id) || !mini?.isConnected) return;
+      updateCover(mini.querySelector('.cover')!, src);
+      const sheet = document.querySelector<HTMLElement>('#np-overlay .sheet');
+      if (sheet) {
+        updateCover(sheet.querySelector('.np-cover')!, src);
+        applyCoverColor(sheet, current);
+      }
+    }).catch(() => {});
+  }
   const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
   updatePlayButton(mini.querySelector('#mini-play'), playing, playbackLabel(playing), loadingAudio());
   if (previewCandidate) updatePreviewProgress();
@@ -1396,6 +1443,7 @@ function applyCoverColor(sheet: HTMLElement, track: LocalTrack): void {
       if (!dominant.count) return;
       const color = [dominant.r, dominant.g, dominant.b].map((v) => Math.round(v / dominant.count)).join(' ');
       coverColors.set(track.id, color);
+      if (coverColors.size > 96) coverColors.delete(coverColors.keys().next().value!);
       sheet.style.setProperty('--cover-rgb', color);
     } catch {
       // Недоступная обложка не должна мешать воспроизведению.
@@ -1519,7 +1567,7 @@ function renderNowPlayingSheet(): string {
           ${preview ? '' : `<button class="sm" id="np-queue" aria-haspopup="dialog">${icon('queue')} Очередь</button>`}
           <button class="sm" id="np-close" aria-label="Закрыть">${icon('close')}</button>
         </div>
-        <div class="np-cover" ${lyricsTrackId ? 'hidden' : ''}>${renderCover(cur)}</div>
+        <div class="np-cover" ${lyricsTrackId ? 'hidden' : ''}>${renderCover(cur, true)}</div>
         ${lyricsTrackId ? '<div id="lyrics-panel" aria-label="Текст песни" role="region" tabindex="0"></div>' : ''}
         <div style="text-align:center">
           <div id="np-title" style="font-size:20px;font-weight:700">${esc(cur.title)}</div>
@@ -1932,6 +1980,8 @@ function render(): void {
   const playingSheet = root.querySelector<HTMLElement>('#np-overlay .sheet');
   if (playingSheet) applyNowPlayingBackground(playingSheet);
 
+  coverObserver?.disconnect();
+  observeCovers(root);
   bindDomEvents();
   syncPlaybackDom();
 }
@@ -2097,6 +2147,7 @@ function refreshQueueSheet(): void {
   if (!sheet) return;
   if (!previous) sheet.parentElement?.classList.add('opening');
   sheet.scrollTop = scroll;
+  observeCovers(sheet);
   bindSwipe(sheet, 'sheet');
   bindQueueSheet();
 }
@@ -2332,7 +2383,7 @@ function bindDomEvents(): void {
         render();
         return showToast(storageError(err), 'err');
       }
-      coverUrls.delete(id);
+      storage.covers.delete(id);
       coverColors.delete(id);
       removeTrackFromQueue(id);
       await refreshLibrary();
@@ -2672,6 +2723,7 @@ engine.subscribe((state) => {
   }
 
   const changedTrack = prev.currentTrack?.id !== state.currentTrack?.id;
+  if (changedTrack) storage.covers.pinned = state.currentTrack?.id;
   if (changedTrack && showNowPlaying && !previewCandidate) syncNowPlayingTrack();
   if (lyricsTrackId === state.currentTrack?.id) syncLyrics?.(state.currentTime);
 
@@ -2766,6 +2818,10 @@ function lockApp(): void {
   stopPreview();
   engine.stop();
   persistence.clear();
+  coverObserver?.disconnect();
+  storage.covers.clear();
+  coverColors.clear();
+  clearOfflineArtwork();
   try {
     clearRememberedAuth();
   } catch {
