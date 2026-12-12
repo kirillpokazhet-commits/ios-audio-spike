@@ -39,13 +39,11 @@ export async function localAccess(relay: string): Promise<'public' | 'offline' |
   return required ? 'protected' : 'public';
 }
 
-export function takeUrlToken(): string {
+export function clearLegacyUrlToken(): void {
   const url = new URL(window.location.href);
-  if (!url.searchParams.has('token')) return '';
-  const token = url.searchParams.get('token')?.trim() ?? '';
+  if (!url.searchParams.has('token')) return;
   url.searchParams.delete('token');
   history.replaceState(history.state, '', url);
-  return token;
 }
 
 async function authRequest<T>(relayUrl: string, path: string, read: (response: Response) => Promise<T>, token?: string): Promise<T> {

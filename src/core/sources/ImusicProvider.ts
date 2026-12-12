@@ -1,5 +1,5 @@
 import type { ExternalTrackCandidate } from '../types';
-import { appendRelayToken, buildRelayHeaders, type ISourceProvider, type SourceConfig } from './ISourceProvider';
+import { buildRelayHeaders, type ISourceProvider, type SourceConfig } from './ISourceProvider';
 
 interface RelaySearchResponse {
   tracks?: Array<{
@@ -36,7 +36,7 @@ export class ImusicProvider implements ISourceProvider {
     const origin = (config.imusicOrigin || 'https://two.imusic.fm').trim().replace(/\/+$/, '');
     const url = `${relay}/api/imusic/${path}&origin=${encodeURIComponent(origin)}`;
 
-    const res = await fetch(url, { signal, headers: buildRelayHeaders(config) });
+    const res = await fetch(url, { signal, headers: buildRelayHeaders(config), redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
     if (res.status === 404 && path.startsWith('collection?')) {
       throw new Error('Этот прокси не поддерживает подборки iMusic. Обновите Relay или выберите Audius.');
     }
@@ -61,9 +61,6 @@ export class ImusicProvider implements ISourceProvider {
   buildDownloadRequestUrl(candidate: ExternalTrackCandidate, config: SourceConfig): string {
     const relay = config.relayUrl.trim().replace(/\/+$/, '');
     const origin = (config.imusicOrigin || 'https://two.imusic.fm').trim().replace(/\/+$/, '');
-    return appendRelayToken(
-      `${relay}/api/imusic/download?url=${encodeURIComponent(candidate.downloadUrl)}&origin=${encodeURIComponent(origin)}`,
-      config
-    );
+    return `${relay}/api/imusic/download?url=${encodeURIComponent(candidate.downloadUrl)}&origin=${encodeURIComponent(origin)}`;
   }
 }

@@ -210,3 +210,85 @@ test('damaged queue and full localStorage do not block playback', async () => {
   await engine.playTracks([track('a',false)]);
   assert.equal(engine.getState().status, 'playing');
 });
+
+const { PreviewAudioEngine } = require('../src/adapters/pwa/PreviewAudioEngine.ts');
+
+function makePreview(coordinator, engine, fileFor, stream = item => 'https://music.invalid/' + item.id) {
+  const audio = new FakeAudio();
+  document.createElement = () => audio;
+  return new PreviewAudioEngine(coordinator, {
+    stream, file: fileFor, changed() {}, progress() {}, error: assert.fail,
+    stopped: restore => { if (restore) engine.restoreSession(); },
+  });
+}
+
+test('closing preview during OPFS restores library lockscreen actions without autoplay', async () => {
+  const gate = Promise.withResolvers();
+  const {engine, audio, coordinator, actions} = setup(() => gate.promise);
+  const preview = makePreview(coordinator, engine, () => undefined);
+  const pending = engine.playTracks([track('local')]);
+  preview.select([track('preview',false)], 0);
+  preview.stop();
+  gate.resolve(file());
+  await pending;
+  assert.equal(audio.starts, 0);
+  assert.equal(coordinator.owns('library'), true);
+  actions.play();
+  await new Promise(setImmediate);
+  assert.equal(audio.starts, 1);
+  engine.stop();
+});
+
+test('a downloaded preview preserves position, pause and the next item', async () => {
+  for (const paused of [true,false]) {
+    const {engine, coordinator} = setup();
+    let local = false;
+    const preview = makePreview(coordinator, engine, id => local && id === 'a' ? Promise.resolve(file()) : undefined);
+    preview.select([track('a',false),track('b',false)],0);
+    preview.audio.currentTime = 36;
+    if (paused) preview.toggle();
+    local = true;
+    await preview.downloaded('a');
+    assert.match(preview.audio.src,/^blob:/);
+    assert.equal(preview.audio.paused,paused);
+    assert.equal(preview.position,36);
+    preview.next();
+    assert.match(preview.audio.src,/\/b$/);
+    preview.stop();
+  }
+});
+
+test('a late remote ticket cannot replace the active preview or restart a paused track', async () => {
+  const gate = Promise.withResolvers();
+  const {engine, coordinator, audio} = setup();
+  const preview = makePreview(coordinator, engine, () => undefined, t => t.id === 'a' ? gate.promise : 'https://music.invalid/b');
+  preview.select([track('a'),track('b')],0);
+  preview.next();
+  const second = new Html5AudioEngine({}, () => gate.promise, coordinator);
+  const pending = second.playTracks([track('a',false)]);
+  second.pause();
+  gate.resolve('https://music.invalid/a');
+  await pending;
+  assert.equal(preview.candidate,null);
+  assert.equal(audio.starts,0);
+  assert.equal(second.getState().status,'paused');
+  assert.ok(preview.audio.paused);
+});
+
+test('mixed queues survive reload and early advance only applies while hidden', async () => {
+  const {engine,audio} = setup();
+  const tracks = [track('local'),track('cloud',false)];
+  await engine.playTracks([tracks[0]]);
+  engine.playNext(tracks[1]);
+  const saved = engine.queueSnapshot(true);
+  assert.equal(saved.downloadsOnly,false);
+  const {decodeQueue} = require('../src/adapters/pwa/PlaybackPersistence.ts');
+  assert.equal(decodeQueue(saved,tracks).active.length,2);
+  audio.currentTime = 199.8;
+  audio.dispatchEvent(new Event('timeupdate'));
+  assert.equal(engine.getState().currentIndex,0);
+  document.visibilityState = 'hidden';
+  audio.dispatchEvent(new Event('timeupdate'));
+  assert.equal(engine.getState().currentIndex,1);
+  engine.stop();
+});

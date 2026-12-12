@@ -1,6 +1,6 @@
 import { muzonovId } from '../../../relay/muzonov-id.js';
 import type { ExternalTrackCandidate } from '../types';
-import { appendRelayToken, buildRelayHeaders, type ISourceProvider, type SourceConfig } from './ISourceProvider';
+import { buildRelayHeaders, type ISourceProvider, type SourceConfig } from './ISourceProvider';
 
 interface RelaySearchResponse {
   tracks?: Array<{
@@ -26,7 +26,7 @@ export class MuzonovProvider implements ISourceProvider {
     }
 
     const url = `${relay}/api/muzonov/search?q=${encodeURIComponent(query)}`;
-    const res = await fetch(url, { signal, headers: buildRelayHeaders(config) });
+    const res = await fetch(url, { signal, headers: buildRelayHeaders(config), redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
     const data = (await res.json()) as RelaySearchResponse;
     if (!res.ok || data.error) {
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -47,6 +47,6 @@ export class MuzonovProvider implements ISourceProvider {
 
   buildDownloadRequestUrl(candidate: ExternalTrackCandidate, config: SourceConfig): string {
     const relay = config.relayUrl.trim().replace(/\/+$/, '');
-    return appendRelayToken(`${relay}/api/muzonov/download?url=${encodeURIComponent(candidate.downloadUrl)}`, config);
+    return `${relay}/api/muzonov/download?url=${encodeURIComponent(candidate.downloadUrl)}`;
   }
 }
