@@ -26,8 +26,9 @@ import { remoteCandidate } from './core/sources/remoteTrack';
 import { isDownloaded } from './core/types';
 import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsService';
 import { storageError } from './core/storageError';
+import { libraryRefresh } from './core/libraryRefresh';
 import { computeBlobSha256 } from './core/hash';
-import { checkAuthRequired, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
+import { localAccess, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
 import { cleanTag, readAudioTags } from './core/import/tagReader';
 import { archiveFileName, openAlbumArchive } from './core/import/albumArchive';
 import {
@@ -360,17 +361,20 @@ function parseFileName(fileName: string): { artist: string; title: string } {
   return { artist: 'Локальный файл', title: base };
 }
 
-async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
+const refreshLibrary = libraryRefresh(async () => {
+  const [library, space] = await Promise.all([storage.librarySnapshot(), storage.getQuotaInfo()]);
+  return { ...library, space };
+}, (snapshot, syncQueueIfIdle) => {
   integrityReport = null;
   const previous = tracksById;
-  tracks = await storage.listTracks();
+  tracks = snapshot.tracks;
   tracksById = new Map(tracks.map((t) => [t.id, t]));
   tracksBySource = new Map();
   for (const track of tracks) {
     if (track.sourceTrackId && !tracksBySource.has(track.sourceTrackId)) tracksBySource.set(track.sourceTrackId, track);
   }
-  playlists = await storage.listPlaylists();
-  quota = await storage.getQuotaInfo();
+  playlists = snapshot.playlists;
+  quota = snapshot.space;
 
   for (const t of tracks) {
     const old = previous.get(t.id);
@@ -385,7 +389,7 @@ async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
     engine.setQueue(tracks);
   }
   render();
-}
+});
 
 async function importAudioFile(file: File, album = 'Импорт', getCover?: () => Promise<Blob | undefined>) {
   const sha256 = await computeBlobSha256(file);
@@ -412,6 +416,7 @@ let importingFiles = false;
 
 async function handleImportFiles(fileList: FileList | null): Promise<void> {
   if (!fileList?.length || importingFiles) return;
+  if (!navigator.storage?.getDirectory) return showToast('Браузер не поддерживает хранение аудио (OPFS).', 'err');
   if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
   importingFiles = true;
   const totals = { added: 0, archived: 0, duplicates: 0, failed: 0 };
@@ -573,17 +578,27 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
       backupStatus = stage;
       const el = document.getElementById('backup-status-text');
       if (el) el.textContent = stage;
+    }, ({ required, available }) => {
+      const estimate = 'Для файлов понадобится примерно ' + formatBytes(required) +
+        '. Доступно по оценке браузера — ' + (available === null ? 'неизвестно' : formatBytes(available)) + '.';
+      if (available !== null && required > available) {
+        return confirm(estimate + ' Места может не хватить. Начать частичное восстановление?');
+      }
+      return confirm(estimate + ' Восстановить медиатеку?');
     });
+    if (summary.cancelled) return;
     await refreshLibrary(true);
     backupIssues = summary.issues;
+    if (summary.stoppedForSpace) return showToast('Восстановление приостановлено. Освободите место.', 'err', 6500);
     const parts: string[] = [];
     if (summary.restoredTracks > 0) parts.push(`треков +${summary.restoredTracks}`);
     if (summary.restoredPlaylists > 0) parts.push(`плейлистов: ${summary.restoredPlaylists}`);
     if (summary.skippedDuplicates > 0) parts.push(`дублей пропущено: ${summary.skippedDuplicates}`);
     if (summary.failedFiles > 0) parts.push(`ошибок: ${summary.failedFiles}`);
+    if (summary.missingLinks > 0) parts.push('пропущено связей — ' + summary.missingLinks);
     showToast(
       parts.length > 0 ? `Восстановлено: ${parts.join(', ')}` : 'Новых данных для восстановления не найдено',
-      summary.failedFiles > 0 ? 'info' : 'ok',
+      summary.issues.length ? 'info' : 'ok',
       5000
     );
   } catch (err) {
@@ -664,6 +679,7 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
   }
   if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
   if (downloadProgressMap.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
+  if (!navigator.storage?.getDirectory) return showToast('Браузер не поддерживает хранение аудио (OPFS).', 'err');
   const local = findLocalBySourceId(candidate.id);
   if (local && isDownloaded(local)) return;
   const provider = providers.find((p) => p.id === candidate.sourceId);
@@ -2669,8 +2685,10 @@ async function startApp(): Promise<void> {
   const relay = sourceConfig.relayUrl || DEFAULT_RELAY_URL;
   let message = '';
   try {
-    if (!await checkAuthRequired(relay)) {
+    const access = await localAccess(relay);
+    if (access !== 'protected') {
       enterLibrary();
+      if (access === 'offline') showToast('Нет связи с источником. Скачанная музыка доступна.');
       return;
     }
     if (urlToken) {

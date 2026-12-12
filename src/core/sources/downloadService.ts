@@ -16,6 +16,9 @@ export interface DownloadResult {
   duplicate: boolean;
 }
 
+// Match the largest entry supported by backup/zipUtil. Stop unbounded chunked transfers too.
+const MAX_DOWNLOAD = 1024 ** 3;
+
 async function readAudio(res: Response, progress?: (p: DownloadProgress) => void): Promise<Blob> {
   if (res.status !== 200 && res.status !== 206) {
     const error = await res.json().catch(() => null);
@@ -37,10 +40,15 @@ async function readAudio(res: Response, progress?: (p: DownloadProgress) => void
     totalBytes = +match[2];
   }
   if (!res.body) throw new Error(partial);
+  if (totalBytes > MAX_DOWNLOAD) {
+    await res.body.cancel().catch(() => {});
+    throw new Error('Файл превышает 1 ГиБ');
+  }
   let loadedBytes = 0;
   const stream = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       loadedBytes += chunk.length;
+      if (loadedBytes > MAX_DOWNLOAD) throw new Error('Файл превышает 1 ГиБ');
       if (totalBytes && loadedBytes > totalBytes) throw new Error(partial);
       progress?.({ loadedBytes, totalBytes, percent: totalBytes ? Math.floor(loadedBytes / totalBytes * 100) : null });
       controller.enqueue(chunk);
@@ -54,7 +62,19 @@ async function readAudio(res: Response, progress?: (p: DownloadProgress) => void
         (header[0] === 255 && (header[1] & 224) === 224))) {
     throw new Error('Не удалось распознать аудиофайл');
   }
-  return file.slice(0, file.size, mime);
+  const audio = file.slice(0, file.size, mime);
+  if (signature.startsWith('RIFF') && (signature.slice(8, 12) !== 'WAVE' ||
+      new DataView(header.buffer).getUint32(4, true) + 8 > file.size)) throw new Error(partial);
+  // A signature (especially an ID3 tag) alone is not evidence of any audio frames.
+  try {
+    const { parseBlob } = await import('music-metadata');
+    const { format } = await parseBlob(audio, { duration: true, skipCovers: true });
+    if (!format.codec || !format.sampleRate || !format.numberOfChannels ||
+        !(Number(format.duration || format.containerDuration) > 0)) throw new Error(partial);
+  } catch {
+    throw new Error('Не удалось проверить аудиоданные. Повторите загрузку или выберите другой источник.');
+  }
+  return audio;
 }
 
 async function loadCover(candidate: ExternalTrackCandidate, signal: AbortSignal) {

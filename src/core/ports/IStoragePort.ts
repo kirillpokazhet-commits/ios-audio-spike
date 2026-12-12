@@ -5,7 +5,7 @@ export interface IStoragePort {
   getQuotaInfo(): Promise<StorageQuotaInfo>;
 
   // Tracks
-  listTracks(): Promise<LocalTrack[]>;
+  listTracks(issues?: string[]): Promise<LocalTrack[]>;
   saveRemoteTrack(candidate: ExternalTrackCandidate, addedAt?: number): Promise<LocalTrack>;
   attachDownloadedFileToTrack(
     trackId: string, audioBlob: Blob, fileName: string, mimeType: string, coverBlob?: Blob | null
@@ -17,7 +17,8 @@ export interface IStoragePort {
   saveAudioFile(
     file: File | Blob,
     meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'> & { addedAt?: number },
-    coverBlob?: Blob | null
+    coverBlob?: Blob | null,
+    restore?: { shareWith?: LocalTrack; repair?: LocalTrack }
   ): Promise<LocalTrack>;
   getTrackPlayableFile(track: LocalTrack): Promise<File>;
   getTrackCoverUrl(track: LocalTrack): Promise<string | null>;
@@ -27,7 +28,7 @@ export interface IStoragePort {
   clearAll(): Promise<void>;
 
   // Playlists
-  listPlaylists(): Promise<Playlist[]>;
+  listPlaylists(issues?: string[]): Promise<Playlist[]>;
   createPlaylist(name: string): Promise<Playlist>;
   renamePlaylist(playlistId: string, newName: string): Promise<void>;
   upsertPlaylist(playlist: Playlist): Promise<Playlist>;

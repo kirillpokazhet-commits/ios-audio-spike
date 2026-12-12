@@ -27,14 +27,41 @@ test('refuse partial, empty, truncated and disguised HTML downloads', async () =
   }
 });
 
+function wave() {
+  const data = Buffer.alloc(8044);
+  data.write('RIFF');
+  data.writeUInt32LE(data.length - 8, 4);
+  data.write('WAVEfmt ', 8);
+  data.writeUInt32LE(16, 16);
+  data.writeUInt16LE(1, 20);
+  data.writeUInt16LE(1, 22);
+  data.writeUInt32LE(8000, 24);
+  data.writeUInt32LE(8000, 28);
+  data.writeUInt16LE(1, 32);
+  data.writeUInt16LE(8, 34);
+  data.write('data', 36);
+  data.writeUInt32LE(8000, 40);
+  return data;
+}
+
+test('unknown length needs actual audio, and oversized transfers are refused', async () => {
+  for (const body of ['ID3', 'ID3' + 'x'.repeat(4096), wave().subarray(0, 300)]) {
+    await assert.rejects(load(async () => new Response(body, { headers: { 'content-type': 'audio/mpeg' } })));
+  }
+  await assert.rejects(load(async () => new Response(wave(), { headers: {
+    'content-type': 'audio/wav', 'content-length': String(2 ** 31),
+  } })), /1 ГиБ/);
+  assert.equal((await load(async () => new Response(wave(), { headers: { 'content-type': 'audio/wav' } }))).track.sizeBytes, 8044);
+});
+
 test('complete range uses header authentication only', async () => {
   const result = await load(async (url, options) => {
     assert.equal(new URL(url).searchParams.has('token'), false);
     assert.equal(options.headers['X-Personal-Token'], config.relayToken);
     assert.equal(options.redirect, 'error');
-    return new Response('ID3audio', { status: 206, headers: { 'content-type': 'audio/mpeg', 'content-range': 'bytes 0-7/8' } });
+    return new Response(wave(), { status: 206, headers: { 'content-type': 'audio/wav', 'content-range': 'bytes 0-8043/8044' } });
   });
-  assert.equal(result.track.sizeBytes, 8);
+  assert.equal(result.track.sizeBytes, 8044);
 });
 
 test('network interruption and manual cancellation reject cleanly', async () => {

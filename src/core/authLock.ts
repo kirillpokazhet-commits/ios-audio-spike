@@ -1,4 +1,5 @@
 const UNLOCKED_KEY = 'gem_music_auth_unlocked_v1';
+const PUBLIC_RELAY_KEY = 'gem_music_public_relay_v1';
 const CHECK_TIMEOUT_MS = 6000;
 
 export function isAuthRemembered(): boolean {
@@ -15,6 +16,27 @@ export function rememberAuth(): void {
 
 export function clearRememberedAuth(): void {
   localStorage.removeItem(UNLOCKED_KEY);
+  localStorage.removeItem(PUBLIC_RELAY_KEY);
+}
+
+// A public grant applies only to the verified relay and only during network failure.
+export async function localAccess(relay: string): Promise<'public' | 'offline' | 'protected'> {
+  let required: boolean;
+  try {
+    required = await checkAuthRequired(relay);
+  } catch (error) {
+    if (error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')) {
+      try {
+        if (localStorage.getItem(PUBLIC_RELAY_KEY) === relay) return 'offline';
+      } catch { /* No saved grant. */ }
+    }
+    throw error;
+  }
+  try {
+    if (required) localStorage.removeItem(PUBLIC_RELAY_KEY);
+    else localStorage.setItem(PUBLIC_RELAY_KEY, relay);
+  } catch { /* Access for the current page still works. */ }
+  return required ? 'protected' : 'public';
 }
 
 export function takeUrlToken(): string {

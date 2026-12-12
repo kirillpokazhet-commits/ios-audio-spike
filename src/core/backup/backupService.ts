@@ -38,7 +38,22 @@ export interface RestoreSummary {
   skippedDuplicates: number;
   restoredPlaylists: number;
   failedFiles: number;
+  missingLinks: number;
+  stoppedForSpace: boolean;
+  cancelled: boolean;
   issues: string[];
+}
+
+export interface RestoreSpace {
+  required: number;
+  available: number | null;
+}
+
+async function backupSnapshot(storage: IStoragePort) {
+  const issues: string[] = [];
+  const [tracks, playlists] = await Promise.all([storage.listTracks(issues), storage.listPlaylists(issues)]);
+  if (issues.length) throw new Error('Сначала проверьте медиатеку. ' + issues.join(' · '));
+  return { tracks, playlists };
 }
 
 function sanitizeFileName(name: string): string {
@@ -217,7 +232,7 @@ function buildManifest(
  */
 export async function exportPlaylistsJsonBackup(storage: IStoragePort): Promise<ShareOutcome> {
   await storage.ensureTrackHashes();
-  const [tracks, playlists] = await Promise.all([storage.listTracks(), storage.listPlaylists()]);
+  const { tracks, playlists } = await backupSnapshot(storage);
   const manifest = buildManifest(tracks, playlists);
   const jsonText = JSON.stringify(manifest, null, 2);
   parseManifestJson(jsonText);
@@ -246,7 +261,7 @@ export async function prepareFullLibraryBackup(
   onProgress?.('Подготовка хэшей SHA-256...');
   await storage.ensureTrackHashes();
 
-  const [tracks, playlists] = await Promise.all([storage.listTracks(), storage.listPlaylists()]);
+  const { tracks, playlists } = await backupSnapshot(storage);
   if (tracks.length === 0 && playlists.length === 0) {
     throw new Error('Медиатека пуста — нечего сохранять в бэкап');
   }
@@ -338,19 +353,20 @@ function isAudioFileName(name: string): boolean {
 async function mergeManifestPlaylists(
   manifest: PlaylistsBackupManifest,
   storage: IStoragePort,
-  idMap: Map<string, string>
-): Promise<number> {
+  idMap: Map<string, string>,
+  summary: RestoreSummary
+): Promise<void> {
   const [currentTracks, currentPlaylists] = await Promise.all([
     storage.listTracks(),
     storage.listPlaylists(),
   ]);
 
-  const trackBySha = new Map<string, LocalTrack>();
+  const trackBySha = new Map<string, LocalTrack | null>();
   const trackById = new Map<string, LocalTrack>();
   const trackByFileName = new Map<string, LocalTrack | null>();
   for (const t of currentTracks) {
     trackById.set(t.id, t);
-    if (t.sha256) trackBySha.set(t.sha256, t);
+    if (t.sha256) trackBySha.set(t.sha256, trackBySha.has(t.sha256) ? null : t);
     const name = t.fileName.toLowerCase();
     trackByFileName.set(name, trackByFileName.has(name) ? null : t);
   }
@@ -358,38 +374,26 @@ async function mergeManifestPlaylists(
   const manifestTrackById = new Map(manifest.tracks.map((t) => [t.id, t]));
   const existingById = new Map(currentPlaylists.map((p) => [p.id, p]));
 
-
-  let restoredCount = 0;
-
   for (const bpl of manifest.playlists) {
     const resolvedTrackIds: string[] = [];
     const seen = new Set<string>();
 
-    const pushIfValid = (localId: string | undefined) => {
-      if (localId && trackById.has(localId) && !seen.has(localId)) {
-        seen.add(localId);
-        resolvedTrackIds.push(localId);
+    for (const oldId of bpl.trackIds) {
+      const meta = manifestTrackById.get(oldId)!;
+      const sameId = trackById.get(oldId);
+      let id = idMap.get(oldId);
+      if (!id && meta.sha256) {
+        id = sameId?.sha256 === meta.sha256 ? oldId : trackBySha.get(meta.sha256)?.id;
+      } else if (!id && meta.isDownloaded !== false) {
+        id = sameId?.fileName === meta.fileName ? oldId : trackByFileName.get(meta.fileName.toLowerCase())?.id;
       }
-    };
-
-    for (const oldId of bpl.trackIds || []) {
-      const mapped = idMap.get(oldId);
-      if (mapped) {
-        pushIfValid(mapped);
+      if (!id || !trackById.has(id) || seen.has(id)) {
+        summary.missingLinks++;
+        summary.issues.push('«' + bpl.name + '» — не удалось связать «' + meta.title + '» (' + oldId + ')');
         continue;
       }
-      if (trackById.has(oldId)) {
-        pushIfValid(oldId);
-        continue;
-      }
-      const mTrack = manifestTrackById.get(oldId);
-      if (mTrack?.sha256 && trackBySha.has(mTrack.sha256)) {
-        pushIfValid(trackBySha.get(mTrack.sha256)!.id);
-        continue;
-      }
-      if (mTrack?.fileName && !mTrack.sha256) {
-        pushIfValid(trackByFileName.get(mTrack.fileName.toLowerCase())?.id);
-      }
+      seen.add(id);
+      resolvedTrackIds.push(id);
     }
 
     if (bpl.trackIds.length && !resolvedTrackIds.length) continue;
@@ -405,7 +409,7 @@ async function mergeManifestPlaylists(
         }
       }
       await storage.upsertPlaylist({ ...existing, trackIds: mergedIds });
-      restoredCount++;
+      summary.restoredPlaylists++;
     } else {
       const newPl: Playlist = {
         id: bpl.id || (crypto.randomUUID ? crypto.randomUUID() : `pl-${Date.now()}-${Math.random()}`),
@@ -415,11 +419,10 @@ async function mergeManifestPlaylists(
         isSystem: bpl.isSystem,
       };
       await storage.upsertPlaylist(newPl);
-      restoredCount++;
+      summary.restoredPlaylists++;
     }
   }
 
-  return restoredCount;
 }
 
 /**
@@ -432,17 +435,38 @@ async function mergeManifestPlaylists(
 export async function restoreFromBackupFiles(
   files: File[],
   storage: IStoragePort,
-  onProgress?: (stage: string) => void
+  onProgress?: (stage: string) => void,
+  confirmSpace?: (space: RestoreSpace) => boolean
 ): Promise<RestoreSummary> {
   const summary: RestoreSummary = {
     restoredTracks: 0,
     skippedDuplicates: 0,
     restoredPlaylists: 0,
     failedFiles: 0,
+    missingLinks: 0,
+    stoppedForSpace: false,
+    cancelled: false,
     issues: [],
   };
 
   if (files.length === 0) return summary;
+
+  try {
+    return await restoreFiles(files, storage, summary, onProgress, confirmSpace);
+  } catch (error) {
+    if (!(error instanceof Error && error.name === 'QuotaExceededError')) throw error;
+    summary.stoppedForSpace = true;
+    summary.issues.push('Не хватило места. Уже сохранено треков — ' + summary.restoredTracks +
+      ', плейлистов — ' + summary.restoredPlaylists +
+      '. Освободите место и снова выберите весь комплект. Сохранённые треки будут учтены.');
+    return summary;
+  }
+}
+
+async function restoreFiles(
+  files: File[], storage: IStoragePort, summary: RestoreSummary,
+  onProgress?: (stage: string) => void, confirmSpace?: (space: RestoreSpace) => boolean
+): Promise<RestoreSummary> {
 
   const manifests: PlaylistsBackupManifest[] = [];
   const idMap = new Map<string, string>();
@@ -458,13 +482,54 @@ export async function restoreFromBackupFiles(
       looseAudioFiles.push(file);
     }
   }
-  for (const manifest of [...manifests, ...archives.flatMap((a) => a.manifest ? [a.manifest] : [])]) {
-    for (const t of manifest.tracks) {
-      if (t.remoteSourceId === 'muzonov' && t.remoteDownloadUrl) t.sourceTrackId = await muzonovId(t.remoteDownloadUrl);
+  const current = await storage.listTracks();
+  const byId = new Map(current.map(t => [t.id, t]));
+  const manifestIds = new Map<string, BackupTrackEntry>();
+  for (const manifest of [...manifests, ...archives.flatMap(a => a.manifest ? [a.manifest] : [])]) {
+    for (const track of manifest.tracks) {
+      if (track.remoteSourceId === 'muzonov' && track.remoteDownloadUrl) {
+        track.sourceTrackId = await muzonovId(track.remoteDownloadUrl);
+      }
+      const previous = manifestIds.get(track.id);
+      if (previous && (previous.sha256 !== track.sha256 || previous.sourceTrackId !== track.sourceTrackId)) {
+        throw new Error('Выбраны разные версии одного трека. Восстановите копии по очереди.');
+      }
+      manifestIds.set(track.id, track);
+    }
+  }
+
+  if (confirmSpace) {
+    const hashes = new Set(current.filter(isDownloaded).map(t => t.sha256).filter(Boolean));
+    let required = looseAudioFiles.reduce((total, file) => total + file.size, 0);
+    for (const { entries, manifest, prefix } of archives) {
+      if (!manifest) {
+        for (const entry of entries) if (isAudioFileName(entry.name)) required += entry.uncompressedSize;
+        continue;
+      }
+      const sizes = new Map(entries.map(e => [e.name, e.uncompressedSize]));
+      for (const t of manifest.tracks) {
+        if (t.isDownloaded === false) continue;
+        if (!t.sha256 || !hashes.has(t.sha256)) required += t.sizeBytes;
+        if (t.sha256) hashes.add(t.sha256);
+        if (t.archiveCoverPath && (!t.sha256 || byId.get(t.id)?.sha256 !== t.sha256)) {
+          required += sizes.get(t.archiveCoverPath) ?? sizes.get(prefix + t.archiveCoverPath) ?? 0;
+        }
+      }
+    }
+    const { usageBytes, quotaBytes, opfsSupported } = await storage.getQuotaInfo();
+    if (required && opfsSupported === false) {
+      throw new Error('Браузер не поддерживает хранение аудио (OPFS). Откройте приложение в Safari на iPhone.');
+    }
+    const available = quotaBytes ? Math.max(0, quotaBytes - usageBytes) : null;
+    if (!confirmSpace({ required, available })) {
+      summary.cancelled = true;
+      return summary;
     }
   }
   onProgress?.('Проверка существующих хэшей...');
-  await storage.ensureTrackHashes();
+  if (await storage.ensureTrackHashes()) {
+    for (const track of await storage.listTracks()) byId.set(track.id, track);
+  }
 
   for (const { entries, manifest: zipManifest, prefix } of archives) {
     const entryByPath = new Map(entries.map((e) => [e.name, e]));
@@ -506,14 +571,29 @@ export async function restoreFromBackupFiles(
             coverBlob = await cEntry.getBlob('image/jpeg');
           }
 
-          const existing = await storage.findTrackBySha256(sha256);
-          if (existing) {
-            idMap.set(meta.id, existing.id);
+          // Preserve card identity, even if two entries share the exact audio bytes.
+          const shared = await storage.findTrackBySha256(sha256);
+          const conflict = byId.get(meta.id);
+          const newId = conflict && conflict.sha256 !== sha256 &&
+            !(meta.sourceTrackId && conflict.sourceTrackId === meta.sourceTrackId && !isDownloaded(conflict))
+            ? 'rst-' + await computeBlobSha256(new Blob([meta.id, sha256])) : meta.id;
+          const same = byId.get(newId);
+          if (same && same.sha256 !== sha256 && (isDownloaded(same) || !meta.sourceTrackId ||
+              same.sourceTrackId !== meta.sourceTrackId)) throw new Error('Конфликт идентификатора трека');
+
+          let intact = shared?.id === newId;
+          if (!intact && shared && same?.sha256 === sha256) {
+            try {
+              const file = await storage.getTrackPlayableFile(same);
+              intact = file.size === meta.sizeBytes && await computeBlobSha256(file) === sha256;
+            } catch { /* Restore this card from the validated copy. */ }
+          }
+          if (intact && same && (!coverBlob || (await storage.getTrackCoverBlob(same))?.size)) {
+            idMap.set(meta.id, same.id);
             summary.skippedDuplicates++;
             continue;
           }
 
-          const newId = crypto.randomUUID ? crypto.randomUUID() : `rst-${Date.now()}-${Math.random()}`;
           const saved = await storage.saveAudioFile(
             audioBlob,
             {
@@ -527,8 +607,10 @@ export async function restoreFromBackupFiles(
               mimeType: meta.mimeType || guessMimeFromName(meta.fileName),
               durationSec: meta.durationSec,
             },
-            coverBlob
+            coverBlob,
+            { shareWith: shared ?? undefined, repair: same }
           );
+          byId.set(saved.id, saved);
           idMap.set(meta.id, saved.id);
           summary.restoredTracks++;
         } catch (err) {
@@ -633,6 +715,7 @@ export async function restoreFromBackupFiles(
       const candidate = remoteCandidate(meta);
       if (!candidate) {
         summary.failedFiles++;
+          summary.issues.push(meta.title + ' — не удалось определить онлайн-источник');
         continue;
       }
       try {
@@ -654,7 +737,7 @@ export async function restoreFromBackupFiles(
       }
     }
     onProgress?.('Восстановление плейлистов...');
-    summary.restoredPlaylists += await mergeManifestPlaylists(manifest, storage, idMap);
+    await mergeManifestPlaylists(manifest, storage, idMap, summary);
   }
 
   diagLog.log(
