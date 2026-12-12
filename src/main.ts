@@ -1,6 +1,8 @@
 import imusicCatalog from '../relay/collections.json';
 import './styles.css';
 import { bindSwipe } from './ui/swipe';
+import { ProgressiveList } from './ui/progressiveList';
+import { sortOptions, type LibrarySort, artistKey, artistName, trackCount, groupArtists, selectTracks, trackRow } from './ui/library';
 import { icon } from './ui/icons';
 import { esc, formatBytes, formatTime } from './ui/format';
 import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
@@ -91,9 +93,6 @@ let libraryView: 'tracks' | 'artists' = 'tracks';
 let selectedArtist: string | null = null;
 let filterOpen = false;
 const SORT_KEY = 'gem_music_library_sort_v1';
-const sortOptions = { recent: 'Недавние', title: 'По названию (А–Я)', artist: 'По исполнителю (А–Я)' };
-type LibrarySort = keyof typeof sortOptions;
-const collator = new Intl.Collator('ru', { sensitivity: 'base', numeric: true });
 let librarySort: LibrarySort = 'recent';
 try {
   const saved = localStorage.getItem(SORT_KEY);
@@ -731,8 +730,7 @@ function findLocalBySourceId(sourceTrackId: string): LocalTrack | undefined {
 }
 
 function getPlaylistTracks(pl: Playlist): LocalTrack[] {
-  const map = new Map(tracks.map((t) => [t.id, t]));
-  return pl.trackIds.map((id) => map.get(id)).filter((t): t is LocalTrack => Boolean(t));
+  return pl.trackIds.map((id) => tracksById.get(id)).filter((t): t is LocalTrack => Boolean(t));
 }
 
 function trackCoverUrl(track: LocalTrack): string | undefined {
@@ -771,7 +769,7 @@ const coverObserver = typeof IntersectionObserver === 'undefined' ? null :
 function observeCovers(root: ParentNode): void {
   root.querySelectorAll<HTMLImageElement>('img[data-local-cover]').forEach((image) => {
     if (coverObserver) coverObserver.observe(image);
-    else loadListCover(image);
+    else queueMicrotask(() => loadListCover(image));
   });
 }
 
@@ -805,52 +803,75 @@ function libraryScope(): LocalTrack[] {
 }
 
 function getLibraryTracks(scope = libraryScope()): LocalTrack[] {
-  const q = libraryFilter.trim().toLowerCase();
-  const visible = scope.filter((track) => selectedArtist !== null
-    ? artistKey(track) === selectedArtist
-    : !q || track.title.toLowerCase().includes(q) || track.artist.toLowerCase().includes(q));
-  const sort = librarySort;
-  return visible.sort((a, b) => sort === 'recent'
-    ? b.addedAt - a.addedAt
-    : collator.compare(a[sort], b[sort]) || collator.compare(a.title, b.title));
+  return selectTracks(scope, selectedArtist, libraryFilter, librarySort);
 }
 
-function trackCount(count: number): string {
-  const last = count % 10;
-  const suffix = count % 100 >= 11 && count % 100 <= 14 ? 'ов' : last === 1 ? '' : last >= 2 && last <= 4 ? 'а' : 'ов';
-  return `${count} трек${suffix}`;
+const list = new ProgressiveList();
+
+function renderTracks(items: LocalTrack[], key: string, playlist = false): string {
+  return list.render(key, items.length, (i) => {
+    const track = items[i];
+    return trackRow(track, i, playlist, renderCover(track), downloadStatus(track));
+  });
 }
 
-function artistName(track: LocalTrack): string {
-  return track.artist.trim() || 'Неизвестный исполнитель';
-}
-
-function artistKey(track: LocalTrack): string {
-  return artistName(track).normalize('NFC').toLocaleLowerCase('ru');
-}
-
-function renderArtistCards(visible: LocalTrack[], scope: LocalTrack[]): string {
-  const matchingKeys = new Set(visible.map(artistKey));
-  const groups = new Map<string, { first: LocalTrack; count: number }>();
-  for (const track of scope) {
-    const key = artistKey(track);
-    if (!matchingKeys.has(key)) continue;
-    const group = groups.get(key);
-    if (group) group.count++;
-    else groups.set(key, { first: track, count: 1 });
+function renderLibraryResults(visible: LocalTrack[], scope: LocalTrack[], artistCards: boolean): string {
+  const key = JSON.stringify([activeTab, libraryView, librarySort, selectedArtist, libraryFilter]);
+  if (!visible.length) {
+    if (scope.length) return `<div class="empty-state">По фильтру ничего не найдено.
+      <button type="button" data-reset-filter>Сбросить фильтр</button></div>`;
+    return `<div class="empty-state">
+      <div class="album-art" aria-hidden="true"><span>${icon('note')}</span></div>
+      ${activeTab === 'downloaded'
+        ? '<h2>Пока нет загрузок</h2>Нажмите «Скачать» у трека в медиатеке или поиске, чтобы слушать его без интернета.'
+        : '<h2>Медиатека пуста</h2>Найдите песню в поиске и нажмите «+» или импортируйте файл.'}
+      <button type="button" data-empty-action>${activeTab === 'downloaded' ? 'К медиатеке' : 'Импортировать файлы'}</button>
+    </div>`;
   }
-  const ordered = [...groups.entries()].sort(([, a], [, b]) => collator.compare(artistName(a.first), artistName(b.first)));
-  return `<div class="track-list">
-    ${ordered.map(([key, { first, count }]) => `
-      <button type="button" class="pl-card artist-card" data-artist="${esc(key)}">
-        <span class="cover">${renderCover(first)}</span>
-        <span class="track-meta">
-          <span class="track-title">${esc(artistName(first))}</span>
-          <span class="track-sub">${trackCount(count)}</span>
-        </span>
-        ${icon('back')}
-      </button>`).join('')}
-  </div>`;
+  if (!artistCards) return renderTracks(visible, key);
+  const groups = groupArtists(visible, scope);
+  return list.render(key, groups.length, (i) => {
+    const [artist, { first, count }] = groups[i];
+    return `<button type="button" class="pl-card artist-card" data-artist="${esc(artist)}">
+      <span class="cover">${renderCover(first)}</span>
+      <span class="track-meta">
+        <span class="track-title">${esc(artistName(first))}</span>
+        <span class="track-sub">${trackCount(count)}</span>
+      </span>
+      ${icon('back')}
+    </button>`;
+  });
+}
+
+function markPlaying(root: ParentNode): void {
+  const active = previewCandidate ? null : playerState.currentTrack?.id;
+  if (!active) return;
+  root.querySelectorAll(`[data-track-id="${CSS.escape(active)}"]`).forEach((row) => row.classList.add('playing'));
+}
+
+function mountList(): void {
+  list.mount((fragment) => {
+    markPlaying(fragment);
+    observeCovers(fragment);
+  });
+}
+
+function updateLibraryResults(): void {
+  const results = document.getElementById('library-results');
+  if (!results) return;
+  const scope = libraryScope();
+  const visible = getLibraryTracks(scope);
+  const count = document.querySelector('.library-count');
+  if (count) count.textContent = trackCount(visible.length);
+  document.querySelectorAll<HTMLButtonElement>('#btn-play-all, #btn-shuffle-all').forEach((button) => {
+    button.disabled = !visible.length;
+  });
+  list.disconnect();
+  results.querySelectorAll('img[data-local-cover]').forEach((image) => coverObserver?.unobserve(image));
+  results.innerHTML = renderLibraryResults(visible, scope, libraryView === 'artists' && !selectedArtist);
+  markPlaying(results);
+  observeCovers(results);
+  mountList();
 }
 
 function renderLibraryTab(): string {
@@ -899,38 +920,7 @@ function renderLibraryTab(): string {
           </div>
         </div>` : ''}
 
-      ${
-        visible.length === 0
-          ? `<div class="empty-state">
-              ${
-                scope.length === 0
-                  ? `<div class="album-art" aria-hidden="true"><span>${icon('note')}</span></div>
-                     ${activeTab === 'downloaded'
-                       ? '<h2>Пока нет загрузок</h2>Нажмите «Скачать» у трека в медиатеке или поиске, чтобы слушать его без интернета.'
-                       : '<h2>Медиатека пуста</h2>Найдите песню в поиске и нажмите «+» или импортируйте файл.'}`
-                  : 'По фильтру ничего не найдено.'
-              }
-            </div>`
-          : artistCards ? renderArtistCards(visible, scope) : `<div class="track-list">
-              ${visible
-                .map((t, idx) => {
-                  return `
-                    <div class="track-row" data-track-id="${esc(t.id)}">
-                      <div class="cover" data-play-lib="${idx}">${renderCover(t)}</div>
-                      <div class="track-meta" data-play-lib="${idx}">
-                        <div class="track-title">${esc(t.title)}</div>
-                        <div class="track-sub">${esc(t.artist)} · ${t.durationSec ? formatTime(t.durationSec) + ' · ' : ''}${isDownloaded(t) ? formatBytes(t.sizeBytes) : 'Онлайн'}</div>
-                      </div>
-                      <div class="track-actions">
-                        ${downloadStatus(t)}
-                        <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
-                      </div>
-                    </div>
-                  `;
-                })
-                .join('')}
-            </div>`
-      }
+      <div id="library-results">${renderLibraryResults(visible, scope, artistCards)}</div>
     </div>
   `;
 }
@@ -964,25 +954,7 @@ function renderPlaylistsTab(): string {
         ${
           plTracks.length === 0
             ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>${icon('addPlaylist')} «Добавить в плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
-            : `<div class="track-list">
-                ${plTracks
-                  .map((t, idx) => {
-                    return `
-                      <div class="track-row" data-track-id="${esc(t.id)}">
-                        <div class="cover" data-play-pl-idx="${idx}">${renderCover(t)}</div>
-                        <div class="track-meta" data-play-pl-idx="${idx}">
-                          <div class="track-title">${esc(t.title)}</div>
-                          <div class="track-sub">${esc(t.artist)}</div>
-                        </div>
-                        <div class="track-actions">
-                          ${downloadStatus(t)}
-                          <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
-                        </div>
-                      </div>
-                    `;
-                  })
-                  .join('')}
-              </div>`
+            : renderTracks(plTracks, 'playlist:' + pl.id, true)
         }
       </div>
     `;
@@ -1317,9 +1289,11 @@ function syncMiniPlayer(): void {
 function syncPlaybackDom(): void {
   if (authPhase !== 'open') return;
   const activeId = previewCandidate ? null : playerState.currentTrack?.id;
-  document.querySelectorAll<HTMLElement>('.page [data-track-id]').forEach((row) => {
-    row.classList.toggle('playing', row.dataset.trackId === activeId);
-  });
+  const page = document.querySelector('.page');
+  if (page) {
+    page.querySelectorAll('[data-track-id].playing').forEach((row) => row.classList.remove('playing'));
+    markPlaying(page);
+  }
   document.querySelectorAll<HTMLElement>('[data-play-local-id]').forEach((button) => {
     const current = button.dataset.playLocalId === activeId;
     button.closest('.track-row')?.classList.toggle('playing', current);
@@ -1892,6 +1866,7 @@ function render(): void {
   const settingsScroll = root.querySelector('#set-overlay .sheet')?.scrollTop ?? 0;
   const queueScroll = root.querySelector('#queue-overlay .sheet')?.scrollTop ?? 0;
 
+  list.disconnect();
   root.innerHTML = `
     <header class="topbar">
       <h1>${titles[activeTab]}</h1>
@@ -1943,25 +1918,34 @@ function render(): void {
 
   coverObserver?.disconnect();
   observeCovers(root);
+  mountList();
   bindDomEvents();
   syncPlaybackDom();
 }
 
-function bindQueueEvents(): void {
-  document.querySelectorAll<HTMLElement>('[data-track-menu]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      trackMenuId = btn.dataset.trackMenu ?? null;
-      render();
-    });
-  });
+function openTrackMenu(button: HTMLElement): void {
+  trackMenuId = button.dataset.trackMenu ?? null;
+  document.getElementById('app')?.insertAdjacentHTML('beforeend', renderTrackMenu());
+  const sheet = document.querySelector<HTMLElement>('#track-menu-overlay .sheet');
+  if (!sheet) return;
+  sheet.parentElement?.classList.add('opening');
+  bindSwipe(sheet, 'sheet');
+  observeCovers(sheet);
+  bindTrackMenu(button);
+  document.getElementById('track-menu-close')?.focus({ preventScroll: true });
+}
 
+function bindTrackMenu(trigger?: HTMLElement): void {
+  const overlay = document.getElementById('track-menu-overlay');
+  if (!overlay) return;
   const closeMenu = () => {
     trackMenuId = null;
-    render();
+    overlay.remove();
+    trigger?.focus({ preventScroll: true });
   };
   document.getElementById('track-menu-close')?.addEventListener('click', closeMenu);
-  document.getElementById('track-menu-overlay')?.addEventListener('click', (event) => {
-    if (event.target === event.currentTarget) closeMenu();
+  overlay.addEventListener('click', (event) => {
+    if (event.target === overlay) closeMenu();
   });
 
   const enqueue = (next: boolean) => {
@@ -1978,7 +1962,76 @@ function bindQueueEvents(): void {
   document.getElementById('queue-end')?.addEventListener('click', () => enqueue(false));
 
   document.getElementById('open-queue')?.addEventListener('click', openQueue);
-  bindQueueSheet();
+
+  document.querySelector<HTMLElement>('[data-remove-download]')?.addEventListener('click', async (event) => {
+    const id = (event.currentTarget as HTMLElement).dataset.removeDownload;
+    if (!id) return;
+    trackMenuId = null;
+    if (playerState.currentTrack?.id === id) engine.stop();
+    try {
+      await storage.removeDownload(id);
+      if (playingDownloads) removeTrackFromQueue(id);
+      await refreshLibrary();
+      showToast('Загрузка удалена. Трек остался в медиатеке.', 'ok');
+    } catch {
+      render();
+      showToast('Не удалось удалить загрузку', 'err');
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-del-track]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const id = el.dataset.delTrack;
+      if (!id) return;
+      const track = tracks.find((entry) => entry.id === id);
+      if (!track) return;
+      const warning = isDownloaded(track) && !remoteCandidate(track)
+        ? ' Файл будет удалён с устройства. Без копии его не восстановить.' : '';
+      if (!confirm('Удалить «' + track.title + '» из медиатеки и всех плейлистов?' + warning)) return;
+      trackMenuId = null;
+      if (playerState.currentTrack?.id === id) engine.stop();
+      try {
+        await storage.deleteTrack(id);
+      } catch (err) {
+        render();
+        return showToast(storageError(err), 'err');
+      }
+      storage.covers.delete(id);
+      coverColors.delete(id);
+      removeTrackFromQueue(id);
+      await refreshLibrary();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-export-track]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.exportTrack;
+      if (!id) return;
+      closeMenu();
+      void handleExportTrack(id);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-rm-from-pl]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      if (!selectedPlaylistId || !el.dataset.rmFromPl) return;
+      trackMenuId = null;
+      await storage.toggleTrackInPlaylist(selectedPlaylistId, el.dataset.rmFromPl);
+      await refreshLibrary();
+    });
+  });
+
+  document.getElementById('edit-track')?.addEventListener('click', () => {
+    const track = tracks.find((t) => t.id === trackMenuId);
+    if (!track) return;
+    const { id, title, artist, album } = track;
+    editingTrack = { id, title, artist, album };
+    trackMenuId = null;
+    render();
+    const input = document.querySelector<HTMLInputElement>('#track-editor [name=title]');
+    input?.focus();
+    input?.select();
+  });
 }
 
 function openQueue(): void {
@@ -2024,17 +2077,6 @@ function bindQueueSheet(): void {
 }
 
 function bindTrackEditor(): void {
-  document.getElementById('edit-track')?.addEventListener('click', () => {
-    const track = tracks.find((t) => t.id === trackMenuId);
-    if (!track) return;
-    const { id, title, artist, album } = track;
-    editingTrack = { id, title, artist, album };
-    trackMenuId = null;
-    render();
-    const input = document.querySelector<HTMLInputElement>('#track-editor [name=title]');
-    input?.focus();
-    input?.select();
-  });
   const form = document.querySelector<HTMLFormElement>('#track-editor');
   if (!form) return;
   const cancel = () => {
@@ -2083,7 +2125,8 @@ function removeTrackFromQueue(id: string): void {
 
 function bindDomEvents(): void {
   renderLyricsPanel();
-  bindQueueEvents();
+  bindTrackMenu();
+  bindQueueSheet();
   bindTrackEditor();
   document.querySelectorAll<HTMLElement>('.sheet').forEach((sheet) => bindSwipe(sheet, 'sheet'));
   const playlist = document.querySelector<HTMLElement>('.playlist-detail');
@@ -2132,13 +2175,6 @@ function bindDomEvents(): void {
       render();
     });
   });
-  document.querySelectorAll<HTMLButtonElement>('[data-artist]').forEach((button) => {
-    button.addEventListener('click', () => {
-      selectedArtist = button.dataset.artist ?? null;
-      render();
-      window.scrollTo(0, 0);
-    });
-  });
   document.getElementById('btn-artist-back')?.addEventListener('click', () => {
     selectedArtist = null;
     render();
@@ -2149,8 +2185,8 @@ function bindDomEvents(): void {
   });
 
   document.getElementById('btn-shuffle-all')?.addEventListener('click', () => {
-    const list = getLibraryTracks();
-    playList(list, Math.floor(Math.random() * list.length), true);
+    const items = getLibraryTracks();
+    playList(items, Math.floor(Math.random() * items.length), true);
   });
 
   document.getElementById('lib-sort')?.addEventListener('change', (e) => {
@@ -2159,7 +2195,6 @@ function bindDomEvents(): void {
       localStorage.setItem(SORT_KEY, librarySort);
     } catch {
       showToast('Сортировка сохранится только до перезагрузки');
-      return;
     }
     render();
   });
@@ -2173,90 +2208,21 @@ function bindDomEvents(): void {
     input.value = '';
   });
 
+  const filter = document.querySelector<HTMLInputElement>('#lib-filter');
   document.getElementById('lib-filter-toggle')?.addEventListener('click', () => {
-    if (libraryFilter) {
-      libraryFilter = '';
-      render();
+    if (libraryFilter && filter) {
+      libraryFilter = filter.value = '';
+      updateLibraryResults();
     }
     filterOpen = !filterOpen;
     document.getElementById('lib-filter-toggle')?.setAttribute('aria-expanded', String(filterOpen));
     document.querySelector('.filter-panel')?.toggleAttribute('inert', !filterOpen);
-    if (filterOpen) document.getElementById('lib-filter')?.focus();
+    if (filterOpen) filter?.focus();
   });
 
-  document.getElementById('lib-filter')?.addEventListener('input', (e) => {
-    libraryFilter = (e.target as HTMLInputElement).value;
-    render();
-    const el = document.getElementById('lib-filter') as HTMLInputElement | null;
-    if (el) {
-      el.focus();
-      el.setSelectionRange(el.value.length, el.value.length);
-    }
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-play-lib]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const idx = Number(el.dataset.playLib);
-      playList(getLibraryTracks(), idx);
-    });
-  });
-
-  document.querySelector<HTMLElement>('[data-remove-download]')?.addEventListener('click', async (event) => {
-    const id = (event.currentTarget as HTMLElement).dataset.removeDownload;
-    if (!id) return;
-    trackMenuId = null;
-    if (playerState.currentTrack?.id === id) engine.stop();
-    try {
-      await storage.removeDownload(id);
-      if (playingDownloads) removeTrackFromQueue(id);
-      await refreshLibrary();
-      showToast('Загрузка удалена. Трек остался в медиатеке.', 'ok');
-    } catch {
-      render();
-      showToast('Не удалось удалить загрузку', 'err');
-    }
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-del-track]').forEach((el) => {
-    el.addEventListener('click', async () => {
-      const id = el.dataset.delTrack;
-      if (!id) return;
-      const track = tracks.find((entry) => entry.id === id);
-      if (!track) return;
-      const warning = isDownloaded(track) && !remoteCandidate(track)
-        ? ' Файл будет удалён с устройства. Без копии его не восстановить.' : '';
-      if (!confirm('Удалить «' + track.title + '» из медиатеки и всех плейлистов?' + warning)) return;
-      trackMenuId = null;
-      if (playerState.currentTrack?.id === id) engine.stop();
-      try {
-        await storage.deleteTrack(id);
-      } catch (err) {
-        render();
-        return showToast(storageError(err), 'err');
-      }
-      storage.covers.delete(id);
-      coverColors.delete(id);
-      removeTrackFromQueue(id);
-      await refreshLibrary();
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-open-pl]').forEach((el) => {
-    el.addEventListener('click', () => {
-      trackMenuId = null;
-      playlistModalTrackId = el.dataset.openPl || null;
-      render();
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-export-track]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const id = el.dataset.exportTrack;
-      if (!id) return;
-      trackMenuId = null;
-      render();
-      void handleExportTrack(id);
-    });
+  filter?.addEventListener('input', () => {
+    libraryFilter = filter.value;
+    updateLibraryResults();
   });
 
   // Playlists events
@@ -2326,23 +2292,6 @@ function bindDomEvents(): void {
     playList(list, Math.floor(Math.random() * list.length), true);
   });
 
-  document.querySelectorAll<HTMLElement>('[data-play-pl-idx]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const pl = playlists.find((p) => p.id === selectedPlaylistId);
-      if (!pl) return;
-      playList(getPlaylistTracks(pl), Number(el.dataset.playPlIdx));
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-rm-from-pl]').forEach((el) => {
-    el.addEventListener('click', async () => {
-      if (!selectedPlaylistId || !el.dataset.rmFromPl) return;
-      trackMenuId = null;
-      await storage.toggleTrackInPlaylist(selectedPlaylistId, el.dataset.rmFromPl);
-      await refreshLibrary();
-    });
-  });
-
   const detail = document.querySelector<HTMLElement>('.collection-detail');
   if (detail) bindSwipe(detail, 'detail', closeCollection);
   document.getElementById('collection-back')?.addEventListener('click', closeCollection);
@@ -2398,16 +2347,6 @@ function bindDomEvents(): void {
     btn.addEventListener('click', () => {
       const candidate = (collection?.items ?? searchResults).find((c) => c.id === btn.dataset.saveId);
       if (candidate) void saveCandidate(candidate);
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('.page [data-dl-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.dlId;
-      if (!id) return;
-      const track = findLocalBySourceId(id);
-      const cand = (collection?.items ?? searchResults).find((c) => c.id === id) || (track && remoteCandidate(track));
-      if (cand) void handleDownloadCandidate(cand);
     });
   });
 
@@ -2669,6 +2608,7 @@ function lockApp(): void {
   stopPreview();
   engine.stop();
   persistence.clear();
+  list.disconnect();
   coverObserver?.disconnect();
   storage.covers.clear();
   coverColors.clear();
@@ -2771,5 +2711,54 @@ async function startApp(): Promise<void> {
   authPhase = 'locked';
   renderLock(message);
 }
+
+// Delegate once so rows added during filtering and scrolling need no listeners.
+const app = document.getElementById('app');
+app?.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  if (event.target instanceof HTMLElement && event.target.matches('.track-meta[role=button]')) {
+    event.preventDefault();
+    if (!event.repeat) event.target.click();
+  }
+});
+
+app?.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element) || authPhase !== 'open') return;
+  const action = event.target.closest<HTMLElement>(
+    '[data-track-menu], [data-play-lib], [data-play-pl-idx], [data-artist], [data-dl-id], [data-open-pl], [data-reset-filter], [data-empty-action]'
+  );
+  if (!action) return;
+  const data = action.dataset;
+  if (data.openPl) {
+    trackMenuId = null;
+    playlistModalTrackId = data.openPl;
+    return render();
+  }
+  if (!action.closest('.page')) return;
+  if (data.trackMenu) return openTrackMenu(action);
+  if (data.playLib !== undefined) return playList(getLibraryTracks(), Number(data.playLib));
+  if (data.playPlIdx !== undefined) {
+    const pl = playlists.find((p) => p.id === selectedPlaylistId);
+    if (pl) playList(getPlaylistTracks(pl), Number(data.playPlIdx));
+  } else if (data.artist !== undefined) {
+    selectedArtist = data.artist;
+    render();
+    window.scrollTo(0, 0);
+  } else if (data.dlId) {
+    const track = findLocalBySourceId(data.dlId);
+    const candidate = (collection?.items ?? searchResults).find((c) => c.id === data.dlId) || (track && remoteCandidate(track));
+    if (candidate) void handleDownloadCandidate(candidate);
+  } else if (data.resetFilter !== undefined) {
+    const filter = document.querySelector<HTMLInputElement>('#lib-filter');
+    if (filter) {
+      libraryFilter = filter.value = '';
+      updateLibraryResults();
+      filter.focus();
+    }
+  } else if (data.emptyAction !== undefined) {
+    if (activeTab === 'downloaded') document.querySelector<HTMLButtonElement>('[data-tab=library]')?.click();
+    else document.getElementById('import-files-input')?.click();
+  }
+});
 
 void startApp();
