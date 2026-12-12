@@ -1,0 +1,32 @@
+[
+  {
+    "id": "new",
+    "title": "Новинки",
+    "path": "/"
+  },
+  {
+    "id": "top",
+    "title": "Топ хитов",
+    "path": "/популярная-музыка/"
+  },
+  {
+    "id": "rap",
+    "title": "Рэп",
+    "path": "/genre/rap/"
+  },
+  {
+    "id": "pop",
+    "title": "Поп",
+    "path": "/genre/pop/"
+  },
+  {
+    "id": "rock",
+    "title": "Рок",
+    "path": "/genre/rock/"
+  },
+  {
+    "id": "dance",
+    "title": "Клубная",
+    "path": "/genre/dance/"
+  }
+]
