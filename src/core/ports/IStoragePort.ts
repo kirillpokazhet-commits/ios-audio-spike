@@ -6,6 +6,8 @@ export interface IStoragePort {
 
   // Tracks
   listTracks(): Promise<LocalTrack[]>;
+  updateTrackMeta(trackId: string, patch: { title?: string; artist?: string; album?: string }): Promise<void>;
+  saveTrackLyrics(trackId: string, lyrics: Pick<LocalTrack, 'lyricsPlain' | 'lyricsSynced'>): Promise<void>;
   findTrackBySha256(sha256: string): Promise<LocalTrack | null>;
   saveAudioFile(
     file: File | Blob,
