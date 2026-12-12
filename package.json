@@ -9,7 +9,8 @@
     "preview": "vite preview --host"
   },
   "dependencies": {
-    "dexie": "^4.0.11"
+    "dexie": "^4.0.11",
+    "music-metadata": "^13.4.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
