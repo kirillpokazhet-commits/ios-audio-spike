@@ -1,3 +1,4 @@
+import imusicCatalog from '../relay/collections.json';
 import './styles.css';
 import { registerSW } from 'virtual:pwa-register';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
@@ -42,11 +43,13 @@ let libraryStarted = false;
 const storage = new OpfsStorageAdapter();
 const engine = new Html5AudioEngine(storage, resolveRemoteStreamUrl);
 
+const imusic = new ImusicProvider();
+const audius = new AudiusProvider();
 const providers: ISourceProvider[] = [
-  new ImusicProvider(),
+  imusic,
   new YouTubeProvider(),
   new MuzonovProvider(),
-  new AudiusProvider(),
+  audius,
   new InternetArchiveProvider(),
 ];
 
@@ -556,6 +559,10 @@ async function handleSearch(): Promise<void> {
     searchError = err instanceof Error ? err.message : String(err);
     diagLog.log('ERROR', `Поиск ошибка: ${searchError}`);
   } finally {
+    if (!searchQuery.trim()) {
+      searchResults = [];
+      searchError = null;
+    }
     isSearching = false;
     render();
   }
@@ -607,6 +614,12 @@ function getPlaylistTracks(pl: Playlist): LocalTrack[] {
 const icons = {
   lock: '<rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
   lyrics: '<path d="M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H9l-5 3v-3a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3Z"/><path d="M7 8h10M7 13h7"/>',
+  spark: '<path d="M10 3Q10 12 2 13Q10 14 10 22Q11 14 19 13Q11 12 10 3ZM19 2v6m-3-3h6"/>',
+  chart: '<path d="M4 20v-6m5 6V9m5 11V3m5 17V7" stroke-width="3"/>',
+  mic: '<rect x="8" y="2" width="8" height="13" rx="4"/><path d="M4 11a8 8 0 0 0 16 0M12 19v3"/>',
+  bolt: '<path d="M14 2 4 14h7l-1 8 10-13h-7Z" fill="currentColor"/>',
+  disc: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M5 12a7 7 0 0 1 7-7m7 7a7 7 0 0 1-7 7"/>',
+  wave: '<path d="M2 10v4m4-8v12m4-15v18m4-13v8m4-11v14m4-9v4"/>',
   filter: '<path d="M3 6h18M6 12h12m-9 6h6"/>',
   more: '<g fill="currentColor" stroke="none"><circle cx="4" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="20" cy="12" r="1.9"/></g>',
   queue: '<path d="M3 5h18M3 12h8M3 19h8"/><path d="m15 10 6 5-6 5Z" fill="currentColor"/>',
@@ -883,7 +896,139 @@ function renderPlaylistsTab(): string {
   `;
 }
 
+type CollectionCard = {
+  id: string;
+  title: string;
+  genre?: string;
+  source: 'imusic' | 'audius';
+};
+
+const cards: CollectionCard[] = [
+  ...imusicCatalog.map(({ id, title }) => ({ id, title, source: 'imusic' as const })),
+  { id: 'week', title: 'Trending недели', source: 'audius' },
+  { id: 'electronic', title: 'Electronic', source: 'audius', genre: 'Electronic' },
+  { id: 'hiphop', title: 'Hip-Hop / Rap', source: 'audius', genre: 'Hip-Hop/Rap' },
+];
+const cardIcons: Record<string, keyof typeof icons> = {
+  new: 'spark', top: 'chart', rap: 'mic', pop: 'heart', rock: 'bolt', dance: 'disc',
+  week: 'globe', electronic: 'wave', hiphop: 'mic',
+};
+const collectionCache = new Map<string, ExternalTrackCandidate[]>();
+let collection: { card: CollectionCard; items: ExternalTrackCandidate[]; error?: string } | null = null;
+let browseScroll = 0;
+const savingCollections = new Set<string>();
+
+function closeCollection(): void {
+  collection = null;
+  render();
+  window.scrollTo(0, browseScroll);
+}
+
+async function openCollection(card: CollectionCard): Promise<void> {
+  if (!collection) browseScroll = window.scrollY;
+  const cached = collectionCache.get(card.id);
+  const view = { card, items: cached ?? [] };
+  collection = view;
+  render();
+  window.scrollTo(0, 0);
+  if (cached) return;
+  try {
+    const raw = card.source === 'imusic'
+      ? await imusic.getCollection(card.id, sourceConfig)
+      : await audius.getTrending(card.genre);
+    const items = deduplicateCandidates(raw);
+    if (!items.length) throw new Error('В подборке пока нет треков.');
+    if (collection !== view) return;
+    collectionCache.set(card.id, items);
+    collection.items = items;
+  } catch (err) {
+    if (collection !== view) return;
+    collection.error = err instanceof Error ? err.message : 'Не удалось загрузить подборку';
+  }
+  if (activeTab === 'search') render();
+}
+
+async function saveCollection(): Promise<void> {
+  if (!collection?.items.length) return;
+  const { card, items } = collection;
+  if (savingCollections.has(card.id)) return;
+  savingCollections.add(card.id);
+  render();
+  try {
+    await storage.saveCollectionPlaylist(card.id, card.title, items);
+    showToast('Подборка сохранена в плейлистах', 'ok');
+  } catch {
+    showToast('Не удалось сохранить подборку', 'err');
+  } finally {
+    savingCollections.delete(card.id);
+    await refreshLibrary(true);
+  }
+}
+
+function renderBrowse(): string {
+  const section = (source: CollectionCard['source'], title: string) => `
+    <section class="browse-section">
+      <h2>${title}</h2>
+      <div class="browse-grid">
+        ${cards.filter(card => card.source === source).map(card => `
+          <button class="browse-card" data-theme="${card.id}" data-collection="${card.id}">
+            ${icon(cardIcons[card.id])}<span>${esc(card.title)}</span>
+          </button>`).join('')}
+      </div>
+    </section>`;
+  return `<div id="browse" ${searchQuery.trim() || isSearching || searchResults.length ? 'hidden' : ''}>
+    ${section('imusic', 'Подборки iMusic')}
+    ${section('audius', 'Мировые тренды · Audius')}
+  </div>`;
+}
+
+function renderCollection(view: NonNullable<typeof collection>): string {
+  const { card, items, error } = view;
+  const saving = savingCollections.has(card.id);
+  return `<div class="page collection-detail">
+    <button id="collection-back">${icon('back')} Обзор</button>
+    <h2 class="browse-card" data-theme="${card.id}">${icon(cardIcons[card.id])}<span>${esc(card.title)}</span></h2>
+    ${error ? `<div class="banner err">${esc(error)}</div><button data-collection="${card.id}">Повторить</button>`
+      : items.length ? `<button id="save-collection" class="primary" ${saving ? 'disabled' : ''}>
+        ${icon(saving ? 'loading' : 'addPlaylist')} Сохранить как плейлист</button>
+        ${renderCandidates(items)}` : '<div class="empty-state" role="status">Загрузка треков…</div>'}
+  </div>`;
+}
+
+function renderCandidates(items: ExternalTrackCandidate[]): string {
+  return `
+      <div class="track-list">
+        ${items
+          .map((c) => {
+            const local = findLocalBySourceId(c.id);
+            return `
+              <div class="track-row search-result">
+                <div class="cover">${c.coverUrl ? `<img loading="lazy" src="${esc(c.coverUrl)}" alt="" />` : icon('note')}</div>
+                <div class="track-meta">
+                  <div class="track-title">${esc(c.title)}</div>
+                  <div class="track-sub">${esc(c.artist)}${c.durationSec ? ' · ' + formatTime(c.durationSec) : ''} · ${esc(c.sourceName)}</div>
+                </div>
+                <div class="track-actions">
+                  ${local && isDownloaded(local)
+                    ? `<button class="sm" data-play-local-id="${esc(local.id)}" aria-label="Воспроизвести">${icon('play')}</button>`
+                    : `<button class="sm" data-preview-id="${esc(c.id)}" title="Превью" aria-label="Превью">${icon('play')}</button>`}
+                  ${local ? '' : `<button class="sm" data-save-id="${esc(c.id)}" title="В медиатеку" aria-label="В медиатеку" ${downloadProgressMap.has(c.id) ? 'disabled' : ''}>${icon('plus')}</button>`}
+                  ${local ? downloadStatus(local) : downloadButton(c.id)}
+                </div>
+                ${local ? `<div class="saved-actions">
+                  <span>${icon('check')} В медиатеке</span>
+                  <button class="sm" data-open-pl="${esc(local.id)}" aria-label="Добавить в плейлист">${icon('plus')} Плейлист</button>
+                </div>` : ''}
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+  `;
+}
+
 function renderSearchTab(): string {
+  if (collection) return renderCollection(collection);
   const provider = selectedProviderId === 'all' ? null : providers.find((p) => p.id === selectedProviderId);
   const needsRelay = (selectedProviderId === 'all' || Boolean(provider?.requiresRelay)) && !sourceConfig.relayUrl.trim();
 
@@ -913,35 +1058,10 @@ function renderSearchTab(): string {
         <button type="submit" class="primary" aria-label="${isSearching ? 'Поиск' : 'Найти'}" ${isSearching ? 'disabled' : ''}>${isSearching ? icon('loading') : 'Найти'}</button>
       </form>
 
-      ${searchError ? `<div class="banner err">${esc(searchError)}</div>` : ''}
+      ${searchError ? `<div id="search-error" class="banner err">${esc(searchError)}</div>` : ''}
 
-      <div class="track-list">
-        ${searchResults
-          .map((c) => {
-            const local = findLocalBySourceId(c.id);
-            return `
-              <div class="track-row search-result">
-                <div class="cover">${c.coverUrl ? `<img src="${esc(c.coverUrl)}" alt="" />` : icon('note')}</div>
-                <div class="track-meta">
-                  <div class="track-title">${esc(c.title)}</div>
-                  <div class="track-sub">${esc(c.artist)}${c.durationSec ? ' · ' + formatTime(c.durationSec) : ''} · ${esc(c.sourceName)}</div>
-                </div>
-                <div class="track-actions">
-                  ${local && isDownloaded(local)
-                    ? `<button class="sm" data-play-local-id="${esc(local.id)}" aria-label="Воспроизвести">${icon('play')}</button>`
-                    : `<button class="sm" data-preview-id="${esc(c.id)}" title="Превью" aria-label="Превью">${icon('play')}</button>`}
-                  ${local ? '' : `<button class="sm" data-save-id="${esc(c.id)}" title="В медиатеку" aria-label="В медиатеку" ${downloadProgressMap.has(c.id) ? 'disabled' : ''}>${icon('plus')}</button>`}
-                  ${local ? downloadStatus(local) : downloadButton(c.id)}
-                </div>
-                ${local ? `<div class="saved-actions">
-                  <span>${icon('check')} В медиатеке</span>
-                  <button class="sm" data-open-pl="${esc(local.id)}" aria-label="Добавить в плейлист">${icon('plus')} Плейлист</button>
-                </div>` : ''}
-              </div>
-            `;
-          })
-          .join('')}
-      </div>
+      ${renderBrowse()}
+      <div id="search-results">${renderCandidates(searchResults)}</div>
     </div>
   `;
 }
@@ -1537,7 +1657,7 @@ function render(): void {
     library: 'Медиатека',
     downloaded: 'Скачанные',
     playlists: 'Плейлисты',
-    search: 'Поиск музыки',
+    search: collection ? (collection.card.source === 'imusic' ? 'iMusic' : 'Audius') : 'Поиск музыки',
   };
 
   // Анимируем только новые панели и сообщения.
@@ -1841,6 +1961,7 @@ function bindDomEvents(): void {
   });
 
   const openSearchWithFocus = () => {
+    collection = null;
     activeTab = 'search';
     selectedPlaylistId = null;
     render();
@@ -1854,7 +1975,10 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       activeTab = btn.dataset.tab as TabId;
-      if (activeTab !== 'search') stopPreview();
+      if (activeTab !== 'search') {
+        collection = null;
+        stopPreview();
+      }
       if (activeTab === 'downloaded' || activeTab === 'library') {
         libraryFilter = '';
         filterOpen = false;
@@ -2073,6 +2197,17 @@ function bindDomEvents(): void {
     });
   });
 
+  const detail = document.querySelector<HTMLElement>('.collection-detail');
+  if (detail) bindSwipe(detail, 'detail', closeCollection);
+  document.getElementById('collection-back')?.addEventListener('click', closeCollection);
+  document.getElementById('save-collection')?.addEventListener('click', () => void saveCollection());
+  document.querySelectorAll<HTMLElement>('[data-collection]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const card = cards.find(item => item.id === btn.dataset.collection);
+      if (card) void openCollection(card);
+    });
+  });
+
   // Search events
   document.getElementById('provider-select')?.addEventListener('change', (e) => {
     selectedProviderId = (e.target as HTMLSelectElement).value;
@@ -2083,6 +2218,14 @@ function bindDomEvents(): void {
 
   document.getElementById('search-input')?.addEventListener('input', (e) => {
     searchQuery = (e.target as HTMLInputElement).value;
+    const browse = document.getElementById('browse');
+    if (browse) browse.hidden = isSearching || Boolean(searchQuery.trim());
+    if (!searchQuery.trim()) {
+      searchResults = [];
+      searchError = null;
+      document.getElementById('search-results')?.replaceChildren();
+      document.getElementById('search-error')?.remove();
+    }
   });
 
   document.getElementById('search-form')?.addEventListener('submit', (e) => {
@@ -2093,14 +2236,14 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = btn.dataset.previewId;
-      const cand = searchResults.find((c) => c.id === id);
+      const cand = (collection?.items ?? searchResults).find((c) => c.id === id);
       if (cand) void handleTogglePreview(cand);
     });
   });
 
   document.querySelectorAll<HTMLElement>('[data-save-id]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const candidate = searchResults.find((c) => c.id === btn.dataset.saveId);
+      const candidate = (collection?.items ?? searchResults).find((c) => c.id === btn.dataset.saveId);
       if (!candidate) return;
       try {
         await storage.saveRemoteTrack(candidate);
@@ -2116,7 +2259,7 @@ function bindDomEvents(): void {
       const id = btn.dataset.dlId;
       if (!id) return;
       const track = findLocalBySourceId(id);
-      const cand = searchResults.find((c) => c.id === id) || (track && remoteCandidate(track));
+      const cand = (collection?.items ?? searchResults).find((c) => c.id === id) || (track && remoteCandidate(track));
       if (cand) void handleDownloadCandidate(cand);
     });
   });
@@ -2180,6 +2323,8 @@ function bindDomEvents(): void {
     const relay = (document.getElementById('cfg-relay') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || '';
     const token = (document.getElementById('cfg-token') as HTMLInputElement | null)?.value.trim() || '';
     const origin = (document.getElementById('cfg-origin') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || 'https://two.imusic.fm';
+    collectionCache.clear();
+    collection = null;
     sourceConfig = { relayUrl: relay, relayToken: token, imusicOrigin: origin };
     saveConfig(sourceConfig);
     showSettings = false;
@@ -2320,6 +2465,8 @@ function lockApp(): void {
   } catch {
     // Продолжаем блокировку текущей страницы.
   }
+  collectionCache.clear();
+  collection = null;
   sourceConfig.relayToken = '';
   saveConfig(sourceConfig);
   renderLock();

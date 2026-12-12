@@ -266,7 +266,7 @@ input[type='file'] { display: none; }
   align-items: center;
 }
 
-.icon-globe {
+.provider-row .icon-globe {
   position: absolute;
   left: 13px;
   color: var(--accent);
@@ -688,13 +688,13 @@ input[type='file'] { display: none; }
 }
 
 /* Touch gestures */
-#app:has(.playlist-detail, .artist-detail) {
+#app:has(.playlist-detail, .artist-detail, .collection-detail) {
   display: flex;
   flex-direction: column;
   overflow-x: clip;
 }
 
-.playlist-detail, .artist-detail {
+.playlist-detail, .artist-detail, .collection-detail {
   flex: 1;
   touch-action: pan-y;
 }
@@ -703,7 +703,7 @@ input[type='file'] { display: none; }
   touch-action: none;
 }
 
-.sheet, .playlist-detail, .artist-detail, .mini-player {
+.sheet, .playlist-detail, .artist-detail, .collection-detail, .mini-player {
   transition: transform .38s cubic-bezier(.22, 1.32, .36, 1);
 }
 
@@ -1201,3 +1201,49 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.32); }
     transform: none !important;
   }
 }
+
+/* Search browse */
+.browse-section + .browse-section { margin-top: 24px; }
+.browse-section h2 { margin: 4px 0 12px; font-size: clamp(19px, 5vw, 23px); letter-spacing: -.035em; }
+.browse-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.browse-card {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  justify-content: flex-start;
+  align-items: flex-end;
+  min-height: clamp(96px, 26vw, 146px);
+  margin: 0;
+  border-radius: 16px;
+  padding: clamp(12px, 3vw, 18px);
+  background: radial-gradient(ellipse at 95% 0%, var(--glow), transparent 82%), var(--base);
+  color: white;
+  text-align: left;
+  font-size: clamp(18px, 4.9vw, 26px);
+  font-weight: 750;
+  letter-spacing: -.035em;
+  line-height: 1.08;
+  text-shadow: 0 1px 6px #0003;
+}
+.browse-card .icon {
+  position: absolute;
+  z-index: -1;
+  right: 3%;
+  top: -4%;
+  width: auto;
+  height: 83%;
+  opacity: .36;
+  transform: rotate(12deg);
+}
+h2.browse-card { font-size: 30px; }
+[data-theme="new"] { --base: #bb1747; --glow: #ff986c; }
+[data-theme="top"] { --base: #5031ac; --glow: #d589ff; }
+[data-theme="rap"] { --base: #9a4115; --glow: #ffbc45; }
+[data-theme="pop"] { --base: #ad236c; --glow: #fe94c6; }
+[data-theme="rock"] { --base: #532137; --glow: #ff5542; }
+[data-theme="dance"] { --base: #1152a7; --glow: #4fe5f0; }
+[data-theme="week"] { --base: #11685e; --glow: #62e7a5; }
+[data-theme="electronic"] { --base: #3335a7; --glow: #5bbfff; }
+[data-theme="hiphop"] { --base: #812f90; --glow: #ff8091; }
+#collection-back { align-self: flex-start; background: transparent; color: var(--accent); padding: 0; font-size: 17px; }
