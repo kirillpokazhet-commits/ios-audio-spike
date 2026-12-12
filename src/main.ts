@@ -1,6 +1,6 @@
 import imusicCatalog from '../relay/collections.json';
 import './styles.css';
-import { registerSW } from 'virtual:pwa-register';
+import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
 import { clearOfflineArtwork } from './adapters/pwa/artworkGenerator';
 import { PlaybackPersistence } from './adapters/pwa/PlaybackPersistence';
@@ -1800,35 +1800,55 @@ function renderPlaylistPickerModal(): string {
   `;
 }
 
+let updateWaiting = false;
+
+function updateLabel(): string {
+  if (updatingApp) return icon('loading') + ' Проверка обновлений…';
+  return icon('refresh') + (updateWaiting ? ' Установить обновление' : ' Проверить обновления');
+}
+
+function syncUpdateButton(): void {
+  const button = document.querySelector<HTMLButtonElement>('#btn-update-app');
+  if (!button) return;
+  button.disabled = updatingApp || backupBusy || importingFiles || downloadProgressMap.size > 0;
+  button.innerHTML = updateLabel();
+}
+
+function canUpdate(): boolean {
+  if (authPhase !== 'open' || !showSettings) return false;
+  if (loadingAudio() || playerState.status === 'playing' || previewState === 'playing') {
+    showToast('Поставьте музыку на паузу перед обновлением');
+    return false;
+  }
+  if (backupBusy || importingFiles || downloadProgressMap.size || backupParts.length || savingCollections.size) {
+    showToast('Завершите загрузки, импорт или экспорт перед обновлением');
+    return false;
+  }
+  if (editingTrack || document.querySelector('#set-overlay input:checked#cfg-forget') ||
+      Array.from(document.querySelectorAll<HTMLInputElement>('#set-overlay input.text-input'))
+        .some((input) => input.value !== input.defaultValue)) {
+    showToast('Сохраните изменения перед обновлением');
+    return false;
+  }
+  return true;
+}
+
 async function updateApp(): Promise<void> {
-  if (updatingApp || backupBusy) return;
-  if (importingFiles || downloadProgressMap.size || backupParts.length) return showToast('Завершите загрузки, импорт или экспорт перед обновлением');
+  if (updatingApp || !canUpdate()) return;
   updatingApp = true;
-  render();
+  syncUpdateButton();
   try {
-    const registration = await navigator.serviceWorker?.getRegistration();
-    if (registration) {
-      await registration.update();
-      // VitePWA включает skipWaiting. Не перезагружаем старую версию во время установки.
-      const worker = registration.installing ?? registration.waiting;
-      if (worker) {
-        await new Promise<void>((resolve, reject) => {
-          const check = () => {
-            if (worker.state !== 'activated' && worker.state !== 'redundant') return;
-            worker.removeEventListener('statechange', check);
-            if (worker.state === 'activated') resolve();
-            else reject(new Error('Установка не завершена'));
-          };
-          worker.addEventListener('statechange', check);
-          check();
-        });
-      }
+    const result = await installUpdate(canUpdate);
+    if (result === 'current') showToast('Установлена последняя версия', 'ok');
+    if (result === 'activated' && canUpdate()) {
+      flushPlayback();
+      window.location.reload();
     }
-    window.location.reload();
   } catch {
-    updatingApp = false;
-    render();
     showToast('Не удалось обновить приложение. Проверьте подключение к сети.', 'err');
+  } finally {
+    updatingApp = false;
+    syncUpdateButton();
   }
 }
 
@@ -1853,7 +1873,7 @@ function renderSettingsModal(): string {
           <button class="sm" id="set-close">Закрыть</button>
         </div>
         <button id="btn-update-app" ${busy ? 'disabled' : ''}>
-          ${updatingApp ? icon('loading') + ' Проверка обновлений…' : icon('refresh') + ' Обновить приложение'}
+          ${updateLabel()}
         </button>
         <button id="set-import" ${busy ? 'disabled' : ''}>${icon('plus')} Импортировать файлы</button>
         <button id="btn-lock-app" class="danger" ${busy ? 'disabled' : ''}>${icon('lock')} Заблокировать / Выйти</button>
@@ -2890,12 +2910,10 @@ function renderLock(message = ''): void {
 
 async function startApp(): Promise<void> {
   const urlToken = takeUrlToken();
-  registerSW({
-    immediate: true,
-    onOfflineReady() {
-      diagLog.log('SYSTEM', 'PWA готова к офлайн-работе');
-    },
-  });
+  void registerApp((waiting) => {
+    updateWaiting = waiting;
+    syncUpdateButton();
+  }).catch(() => diagLog.log('ERROR', 'Не удалось зарегистрировать Service Worker'));
   if (rememberedAuth) {
     enterLibrary();
     return;
