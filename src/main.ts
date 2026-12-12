@@ -723,8 +723,6 @@ function renderLibraryTab(): string {
                         <div class="track-sub">${esc(t.artist)} · ${t.durationSec ? formatTime(t.durationSec) + ' · ' : ''}${formatBytes(t.sizeBytes)}</div>
                       </div>
                       <div class="track-actions">
-                        <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться" aria-label="Поделиться">${icon('share')}</button>
-                        <button class="sm" data-open-pl="${t.id}" title="Добавить в плейлист" aria-label="Добавить в плейлист">${icon('addPlaylist')}</button>
                         <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
                       </div>
                     </div>
@@ -778,7 +776,6 @@ function renderPlaylistsTab(): string {
                           <div class="track-sub">${esc(t.artist)}</div>
                         </div>
                         <div class="track-actions">
-                          <button class="sm" data-export-track="${t.id}" title="Сохранить в Файлы / Поделиться" aria-label="Поделиться">${icon('share')}</button>
                           <button class="sm" data-track-menu="${esc(t.id)}" aria-label="Действия с треком ${esc(t.title)}" aria-haspopup="dialog">${icon('more')}</button>
                         </div>
                       </div>
@@ -1101,6 +1098,8 @@ function renderTrackMenu(): string {
           <button id="play-next">${icon('playNext')} Играть далее</button>
           <button id="queue-end">${icon('queueEnd')} В конец очереди</button>
           <button id="open-queue">${icon('queue')} Очередь</button>
+          <button data-open-pl="${esc(track.id)}">${icon('addPlaylist')} Добавить в плейлист</button>
+          <button data-export-track="${esc(track.id)}">${icon('share')} Поделиться / В «Файлы»</button>
           <button id="edit-track">${icon('edit')} Редактировать</button>
         </div>
         ${selectedPlaylistId
@@ -1680,6 +1679,7 @@ function bindDomEvents(): void {
 
   document.querySelectorAll<HTMLElement>('[data-open-pl]').forEach((el) => {
     el.addEventListener('click', () => {
+      trackMenuId = null;
       playlistModalTrackId = el.dataset.openPl || null;
       render();
     });
@@ -1688,7 +1688,10 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-export-track]').forEach((el) => {
     el.addEventListener('click', () => {
       const id = el.dataset.exportTrack;
-      if (id) void handleExportTrack(id);
+      if (!id) return;
+      trackMenuId = null;
+      render();
+      void handleExportTrack(id);
     });
   });
 
