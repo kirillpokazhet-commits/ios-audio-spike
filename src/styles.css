@@ -44,6 +44,8 @@ body {
   padding-bottom: calc(var(--tab-h) + var(--mini-h) + 32px + var(--safe-bottom));
 }
 
+#app:has(.preview-player) { --mini-h: 104px; }
+
 #app:has(.auth-screen) {
   max-width: none;
   padding: 0;
@@ -486,14 +488,19 @@ input[type='file'] { display: none; }
   font-size: 20px;
 }
 
-.track-row:nth-child(3n + 2) .cover {
+:where(.track-row:nth-child(3n + 2)) .cover {
   color: #dad6ff;
   background: linear-gradient(145deg, #504687, #282543);
 }
 
-.track-row:nth-child(3n) .cover {
+:where(.track-row:nth-child(3n)) .cover {
   color: #baefff;
   background: linear-gradient(145deg, #36657b, #1a2d40);
+}
+
+.cover:has(img), .np-cover:has(img) {
+  background: #14141b;
+  transition-property: transform, opacity;
 }
 
 .cover img, .np-cover img {
@@ -574,7 +581,7 @@ input[type='file'] { display: none; }
 .track-actions .icon { font-size: 16px; }
 
 .track-actions [data-open-pl], .track-actions .primary { color: var(--accent); }
-.track-actions .ok { color: #49dc86; }
+.search-result.playing :is([data-preview-id], [data-play-local-id]) { color: var(--accent); }
 
 .pl-card {
   gap: 14px;
@@ -768,6 +775,48 @@ input[type='file'] { display: none; }
   height: 100%;
   background: var(--accent);
 }
+
+.preview-player {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 44px 44px;
+  grid-template-rows: 48px 36px;
+  row-gap: 2px;
+  padding: 10px 10px 6px;
+  --glass: rgb(33 33 37 / 94%);
+}
+
+.preview-player #mini-play { color: var(--accent); }
+.preview-player #preview-close { color: var(--muted); font-size: 17px; }
+
+.preview-timeline {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-inline: 2px 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #d2d2d8;
+  white-space: nowrap;
+}
+
+.preview-badge {
+  padding: 3px 7px;
+  border-radius: 7px;
+  background: var(--soft);
+  color: #ff8197;
+  font-weight: 600;
+}
+
+#preview-seek {
+  --fill: linear-gradient(to right, var(--accent) var(--progress, 0%), #ffffff40 var(--progress, 0%));
+  touch-action: none;
+}
+
+#preview-seek::-webkit-slider-runnable-track { background: var(--fill); }
+#preview-seek::-moz-range-track { background: var(--fill); }
+#preview-seek::-webkit-slider-thumb { background: var(--accent); }
+#preview-seek::-moz-range-thumb { background: var(--accent); }
 
 .tabbar {
   --glass: rgb(19 19 21 / 80%);
