@@ -2,7 +2,7 @@ import imusicCatalog from '../relay/collections.json';
 import './styles.css';
 import { registerSW } from 'virtual:pwa-register';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
-import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
+import { Html5AudioEngine, setPlaybackActions } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
 import { ImusicProvider } from './core/sources/ImusicProvider';
 import { YouTubeProvider } from './core/sources/YouTubeProvider';
@@ -127,10 +127,12 @@ function showToast(text: string, kind: 'ok' | 'info' | 'err' = 'info', durationM
     `<div class="toast opening ${kind}" role="status">${esc(text)}</div>`);
 }
 
-// Лёгкий плеер предпрослушивания в поиске (не затрагивает офлайн-медиатеку)
+// Очередь превью сохраняется при смене поискового запроса или закрытии подборки.
 const previewAudio = document.createElement('audio');
 previewAudio.preload = 'none';
 previewAudio.setAttribute('playsinline', '');
+let previewQueue: ExternalTrackCandidate[] = [];
+let previewIndex = -1;
 let previewCandidate: ExternalTrackCandidate | null = null;
 let previewState: 'idle' | 'loading' | 'playing' | 'paused' = 'idle';
 let previewVersion = 0;
@@ -138,11 +140,15 @@ let previewVersion = 0;
 function stopPreview(): void {
   if (!previewCandidate) return;
   previewVersion++;
+  if (showNowPlaying) closeNowPlaying();
+  previewQueue = [];
+  previewIndex = -1;
   previewCandidate = null;
   previewState = 'idle';
   previewAudio.pause();
   previewAudio.removeAttribute('src');
   previewAudio.load();
+  engine.setPreviewActive(false);
   syncPlaybackDom();
 }
 
@@ -152,22 +158,62 @@ function previewFailed(): void {
   showToast('Не удалось воспроизвести превью. Попробуйте другой вариант.', 'err');
 }
 
+function seekPreview(seconds: number): void {
+  if (!previewAudio.readyState || !Number.isFinite(seconds)) return;
+  previewAudio.currentTime = Math.max(0, seconds);
+  updatePreviewProgress();
+}
+
 function updatePreviewProgress(): void {
   if (!previewCandidate) return;
-  const slider = document.querySelector<HTMLInputElement>('#preview-seek');
-  const time = document.getElementById('preview-time');
-  if (!slider || !time) return;
   const duration = Number.isFinite(previewAudio.duration) && previewAudio.duration > 0
     ? previewAudio.duration : previewCandidate.durationSec;
   const position = previewAudio.currentTime;
-  slider.disabled = !duration || !previewAudio.readyState;
-  slider.max = String(duration || 1);
-  slider.value = String(position);
-  slider.style.setProperty('--progress', duration ? Math.min(100, position / duration * 100) + '%' : '0%');
-  const label = formatTime(position) + ' / ' + (duration ? formatTime(duration) : '–:––');
-  if (time.textContent !== label) {
-    time.textContent = label;
-    slider.setAttribute('aria-valuetext', label);
+  const elapsed = formatTime(position);
+  const total = duration ? formatTime(duration) : '–:––';
+  const label = elapsed + ' / ' + total;
+  for (const slider of document.querySelectorAll<HTMLInputElement>('#preview-seek, .preview-sheet #np-scrubber')) {
+    slider.disabled = !duration || !previewAudio.readyState;
+    slider.max = String(duration || 1);
+    slider.value = String(position);
+    slider.style.setProperty('--progress', duration ? Math.min(100, position / duration * 100) + '%' : '0%');
+    if (slider.getAttribute('aria-valuetext') !== label) slider.setAttribute('aria-valuetext', label);
+  }
+  for (const [id, value] of [['preview-time', label], ['np-time-cur', elapsed], ['np-time-dur', total]]) {
+    const time = document.getElementById(id);
+    if (time && time.textContent !== value) time.textContent = value;
+  }
+}
+
+function pausePreview(): void {
+  previewVersion++;
+  previewAudio.pause();
+}
+
+function bindPreviewSession(): void {
+  if (!previewCandidate || previewAudio.paused || !('mediaSession' in navigator)) return;
+  setPlaybackActions({
+    play: () => { if (previewAudio.paused) void playPreview(); },
+    pause: pausePreview,
+    previoustrack: previewPrev,
+    nexttrack: previewNext,
+    seekto: ({ seekTime }) => { if (seekTime !== undefined) seekPreview(seekTime); },
+  });
+  navigator.mediaSession.playbackState = 'playing';
+}
+
+function updatePreviewMetadata(candidate: ExternalTrackCandidate): void {
+  if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: candidate.title,
+      artist: candidate.artist,
+      album: candidate.album || 'Превью',
+      artwork: candidate.coverUrl ? [{ src: candidate.coverUrl }] : [],
+    });
+  } catch {
+    // Некорректный адрес обложки не должен прерывать звук.
+    navigator.mediaSession.metadata = null;
   }
 }
 
@@ -178,40 +224,59 @@ for (const event of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked']
 previewAudio.addEventListener('playing', () => {
   if (!previewCandidate || previewAudio.paused) return;
   previewState = 'playing';
+  bindPreviewSession();
   syncPlaybackDom();
 });
 previewAudio.addEventListener('pause', () => {
   if (!previewCandidate || !previewAudio.paused || previewAudio.ended) return;
   previewState = 'paused';
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   syncPlaybackDom();
 });
 previewAudio.addEventListener('ended', () => {
-  if (previewAudio.ended) stopPreview();
+  if (!previewAudio.ended || !previewCandidate) return;
+  if (previewIndex + 1 < previewQueue.length) previewNext();
+  else stopPreview();
 });
 previewAudio.addEventListener('error', () => {
   if (previewAudio.error) previewFailed();
 });
 
-async function handleTogglePreview(candidate: ExternalTrackCandidate): Promise<void> {
-  const version = ++previewVersion;
-  const same = previewCandidate?.id === candidate.id;
-  if (same && !previewAudio.paused) {
-    previewAudio.pause();
-    return;
-  }
+function previewNext(): void {
+  if (previewQueue.length) void playPreview((previewIndex + 1) % previewQueue.length, true);
+}
 
+function previewPrev(): void {
+  if (previewQueue.length) void playPreview((previewIndex + previewQueue.length - 1) % previewQueue.length, true);
+}
+
+function togglePreview(): void {
+  if (previewAudio.paused) void playPreview();
+  else pausePreview();
+}
+
+async function playPreview(index = previewIndex, restart = false): Promise<void> {
+  const candidate = previewQueue[index];
+  if (!candidate) return;
+  const version = ++previewVersion;
   try {
-    if (!same) {
-      const provider = providers.find((p) => p.id === candidate.sourceId);
-      if (!provider) return;
-      if (playerState.status === 'playing') void engine.togglePlayPause();
+    if (!previewCandidate) engine.setPreviewActive(true);
+    if (candidate.id !== previewCandidate?.id) {
       previewCandidate = candidate;
+      previewIndex = index;
+      const provider = providers.find((p) => p.id === candidate.sourceId);
+      if (!provider) return previewFailed();
       previewAudio.src = provider.buildDownloadRequestUrl(candidate, sourceConfig);
       previewAudio.load();
+      updatePreviewMetadata(candidate);
+      if (showNowPlaying) syncNowPlayingTrack();
+    } else if (restart || previewAudio.ended) {
+      previewAudio.currentTime = 0;
     }
     previewState = 'loading';
     syncPlaybackDom();
     await previewAudio.play();
+    if (version === previewVersion) bindPreviewSession();
   } catch {
     // Смена трека, пауза и закрытие могут прервать ещё ожидающий play().
     if (version === previewVersion) previewFailed();
@@ -568,6 +633,15 @@ async function handleSearch(): Promise<void> {
   }
 }
 
+async function saveCandidate(candidate: ExternalTrackCandidate): Promise<void> {
+  try {
+    await storage.saveRemoteTrack(candidate);
+    await refreshLibrary(true);
+  } catch {
+    showToast('Не удалось добавить трек в медиатеку', 'err');
+  }
+}
+
 async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promise<void> {
   if (downloadProgressMap.has(candidate.id)) return;
   const local = findLocalBySourceId(candidate.id);
@@ -662,9 +736,13 @@ function trackCoverUrl(track: LocalTrack): string | undefined {
   return isDownloaded(track) ? coverUrls.get(track.id) : track.remoteCoverUrl;
 }
 
-function renderCover(track: LocalTrack | null): string {
+function currentCoverUrl(track: LocalTrack | ExternalTrackCandidate): string | undefined {
+  return 'coverUrl' in track ? track.coverUrl : trackCoverUrl(track);
+}
+
+function renderCover(track: LocalTrack | ExternalTrackCandidate | null): string {
   if (!track) return icon('note');
-  const url = trackCoverUrl(track);
+  const url = currentCoverUrl(track);
   return url ? `<img src="${esc(url)}" alt="" loading="lazy" />` : icon('note');
 }
 
@@ -1095,12 +1173,13 @@ function createMiniPlayer(preview: boolean): HTMLElement {
   mini.id = 'mini-player';
   mini.className = preview ? 'mini-player preview-player' : 'mini-player';
   mini.innerHTML = `
-    <div class="cover" ${preview ? '' : 'id="mini-open"'}></div>
-    <div class="track-meta" ${preview ? '' : 'id="mini-open-meta"'}>
+    <div class="cover" id="mini-open"></div>
+    <div class="track-meta" id="mini-open-meta">
       <div class="track-title"></div>
       <div class="track-sub"></div>
     </div>
     <button class="sm" id="mini-play"></button>
+    <button class="sm" id="mini-next" aria-label="Следующий трек">${icon('next')}</button>
     ${preview ? `
       <button class="sm" id="preview-close" aria-label="Остановить превью">${icon('close')}</button>
       <div class="preview-timeline">
@@ -1108,35 +1187,34 @@ function createMiniPlayer(preview: boolean): HTMLElement {
         <input id="preview-seek" type="range" min="0" step="0.1" aria-label="Позиция превью" />
         <span id="preview-time"></span>
       </div>` : `
-      <button class="sm" id="mini-next" aria-label="Следующий трек">${icon('next')}</button>
       <div class="mini-progress"><span></span></div>`}
   `;
   mini.querySelector('#mini-play')?.addEventListener('click', () => {
-    if (previewCandidate) void handleTogglePreview(previewCandidate);
+    if (preview) togglePreview();
     else void engine.togglePlayPause();
   });
-  if (preview) {
-    mini.querySelector('#preview-close')?.addEventListener('click', stopPreview);
-    mini.querySelector<HTMLInputElement>('#preview-seek')?.addEventListener('input', (event) => {
-      previewAudio.currentTime = (event.target as HTMLInputElement).valueAsNumber;
-      updatePreviewProgress();
-    });
-  } else {
-    bindSwipe(mini, 'mini');
-    mini.querySelectorAll('#mini-open, #mini-open-meta').forEach((el) => {
-      el.addEventListener('click', () => {
-        showNowPlaying = true;
-        document.getElementById('app')?.insertAdjacentHTML('beforeend', renderNowPlayingSheet());
-        const sheet = document.querySelector<HTMLElement>('#np-overlay .sheet');
-        if (!sheet || !playerState.currentTrack) return;
-        sheet.parentElement?.classList.add('opening');
-        applyCoverColor(sheet, playerState.currentTrack);
-        bindSwipe(sheet, 'sheet');
-        bindNowPlaying();
-      });
-    });
-    mini.querySelector('#mini-next')?.addEventListener('click', () => void engine.next('mini-next'));
-  }
+  mini.querySelector('#mini-next')?.addEventListener('click', () => {
+    if (preview) previewNext();
+    else void engine.next('mini-next');
+  });
+  mini.querySelector('#preview-close')?.addEventListener('click', stopPreview);
+  mini.querySelector('#preview-seek')?.addEventListener('input', (event) => {
+    seekPreview((event.target as HTMLInputElement).valueAsNumber);
+  });
+  bindSwipe(mini, 'mini');
+  mini.addEventListener('click', (event) => {
+    if (event.target instanceof Element && event.target.closest('button, input')) return;
+    if (showNowPlaying) return;
+    showNowPlaying = true;
+    document.getElementById('app')?.insertAdjacentHTML('beforeend', renderNowPlayingSheet());
+    const sheet = document.querySelector<HTMLElement>('#np-overlay .sheet');
+    if (!sheet) return closeNowPlaying();
+    sheet.parentElement?.classList.add('opening');
+    applyNowPlayingBackground(sheet);
+    bindSwipe(sheet, 'sheet');
+    bindNowPlaying();
+    if (preview) updatePreviewProgress();
+  });
   return mini;
 }
 
@@ -1156,7 +1234,7 @@ function syncMiniPlayer(): void {
   const artist = mini.querySelector<HTMLElement>('.track-sub')!;
   if (title.textContent !== current.title) title.textContent = current.title;
   if (artist.textContent !== current.artist) artist.textContent = current.artist;
-  updateCover(mini.querySelector('.cover')!, 'coverUrl' in current ? current.coverUrl : trackCoverUrl(current));
+  updateCover(mini.querySelector('.cover')!, currentCoverUrl(current));
   const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
   const label = previewCandidate ? (playing ? 'Пауза превью' : 'Продолжить превью')
     : (playing ? 'Пауза' : 'Воспроизвести');
@@ -1185,8 +1263,18 @@ function syncPlaybackDom(): void {
       selected && previewState === 'loading');
   });
   syncMiniPlayer();
-  const playing = playerState.status === 'playing';
+  const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
   updatePlayButton(document.getElementById('np-play'), playing, playing ? 'Пауза' : 'Воспроизвести');
+}
+
+function applyNowPlayingBackground(sheet: HTMLElement): void {
+  if (previewCandidate) {
+    // Для внешних обложек canvas может быть недоступен из-за CORS.
+    const url = previewCandidate.coverUrl;
+    sheet.style.setProperty('--preview-art', url ? `url(${JSON.stringify(url)})` : 'none');
+  } else if (playerState.currentTrack) {
+    applyCoverColor(sheet, playerState.currentTrack);
+  }
 }
 
 function applyCoverColor(sheet: HTMLElement, track: LocalTrack): void {
@@ -1320,19 +1408,32 @@ function renderLyricsPanel(): void {
   }
 }
 
+function previewActions(candidate: ExternalTrackCandidate): string {
+  const local = findLocalBySourceId(candidate.id);
+  const save = local
+    ? `<button disabled>${icon('check')} В медиатеке</button>`
+    : `<button id="np-save" ${downloadProgressMap.has(candidate.id) ? 'disabled' : ''}>${icon('plus')} В медиатеку</button>`;
+  const download = local && isDownloaded(local)
+    ? `<button disabled>${icon('check')} Скачано</button>`
+    : downloadButton(candidate.id, true);
+  return save + download;
+}
+
 function renderNowPlayingSheet(): string {
-  if (!showNowPlaying || !playerState.currentTrack) return '';
-  const cur = playerState.currentTrack;
+  const cur = previewCandidate ?? playerState.currentTrack;
+  if (!showNowPlaying || !cur) return '';
+  const preview = 'coverUrl' in cur;
+  const playing = preview ? previewState !== 'paused' : playerState.status === 'playing';
   const maxDur = playerState.duration > 0 ? playerState.duration : 100;
   const curVal = Math.min(playerState.currentTime, maxDur);
   const repeatLabel = playerState.repeat === 'one' ? '1' : playerState.repeat === 'all' ? 'Все' : 'Выкл';
 
   return `
     <div class="overlay" id="np-overlay">
-      <div class="sheet">
+      <div class="sheet ${preview ? 'preview-sheet' : ''}" role="dialog" aria-labelledby="np-heading">
         <div class="sheet-head">
-          <h2>Сейчас играет <small>${isDownloaded(cur) ? 'Офлайн' : 'Онлайн'}</small></h2>
-          <button class="sm" id="np-queue" aria-haspopup="dialog">${icon('queue')} Очередь</button>
+          <h2 id="np-heading">Сейчас играет <small>${preview ? 'Превью' : isDownloaded(cur) ? 'Офлайн' : 'Онлайн'}</small></h2>
+          ${preview ? '' : `<button class="sm" id="np-queue" aria-haspopup="dialog">${icon('queue')} Очередь</button>`}
           <button class="sm" id="np-close" aria-label="Закрыть">${icon('close')}</button>
         </div>
         <div class="np-cover" ${lyricsTrackId ? 'hidden' : ''}>${renderCover(cur)}</div>
@@ -1347,16 +1448,17 @@ function renderNowPlayingSheet(): string {
           <span id="np-time-dur">${formatTime(playerState.duration)}</span>
         </div>
         <div class="np-controls">
-          <button class="sm ${playerState.shuffle ? 'toggle-on' : ''}" id="np-shuffle" aria-label="Перемешать" aria-pressed="${playerState.shuffle}">${icon('shuffle')}</button>
+          ${preview ? '' : `<button class="sm ${playerState.shuffle ? 'toggle-on' : ''}" id="np-shuffle" aria-label="Перемешать" aria-pressed="${playerState.shuffle}">${icon('shuffle')}</button>`}
           <button id="np-prev" aria-label="Предыдущий трек">${icon('next')}</button>
-          <button class="primary big" id="np-play" aria-label="${playerState.status === 'playing' ? 'Пауза' : 'Воспроизвести'}">${icon(playerState.status === 'playing' ? 'pause' : 'play')}</button>
+          <button class="primary big" id="np-play" aria-label="${playing ? 'Пауза' : 'Воспроизвести'}">${icon(playing ? 'pause' : 'play')}</button>
           <button id="np-next" aria-label="Следующий трек">${icon('next')}</button>
-          <button class="sm ${playerState.repeat !== 'off' ? 'toggle-on' : ''}" id="np-repeat" aria-label="Повтор: ${repeatLabel}">${icon('repeat')}<span>${repeatLabel}</span></button>
+          ${preview ? '' : `<button class="sm ${playerState.repeat !== 'off' ? 'toggle-on' : ''}" id="np-repeat" aria-label="Повтор: ${repeatLabel}">${icon('repeat')}<span>${repeatLabel}</span></button>`}
         </div>
         <div class="input-row np-actions">
+          ${preview ? previewActions(cur) : `
           <button id="np-lyrics" aria-pressed="${Boolean(lyricsTrackId)}">${icon('lyrics')} Текст</button>
           <button id="np-add-pl" style="flex:1">${icon('addPlaylist')} В плейлист</button>
-          ${nowPlayingFileAction(cur)}
+          ${nowPlayingFileAction(cur)}`}
         </div>
       </div>
     </div>
@@ -1377,7 +1479,7 @@ function closeNowPlaying(): void {
 }
 
 function syncNowPlayingTrack(): void {
-  const track = playerState.currentTrack;
+  const track = previewCandidate ?? playerState.currentTrack;
   const sheet = document.querySelector<HTMLElement>('#np-overlay .sheet');
   if (!track || !sheet) return closeNowPlaying();
   lyricsTrackId = null;
@@ -1386,11 +1488,15 @@ function syncNowPlayingTrack(): void {
   sheet.querySelector('#np-lyrics')?.setAttribute('aria-pressed', 'false');
   const cover = sheet.querySelector<HTMLElement>('.np-cover')!;
   cover.hidden = false;
-  updateCover(cover, trackCoverUrl(track));
+  updateCover(cover, currentCoverUrl(track));
   sheet.style.removeProperty('--cover-rgb');
-  applyCoverColor(sheet, track);
+  applyNowPlayingBackground(sheet);
   sheet.querySelector('#np-title')!.textContent = track.title;
   sheet.querySelector('#np-artist')!.textContent = track.artist;
+  if ('coverUrl' in track) {
+    sheet.querySelector('.np-actions')!.innerHTML = previewActions(track);
+    return;
+  }
   sheet.querySelector('h2 small')!.textContent = isDownloaded(track) ? 'Офлайн' : 'Онлайн';
   sheet.querySelector('.np-actions button:last-child')!.outerHTML = nowPlayingFileAction(track);
 }
@@ -1407,8 +1513,21 @@ function bindNowPlaying(): void {
     if (e.target === e.currentTarget) closeNowPlaying();
   });
   document.getElementById('np-scrubber')?.addEventListener('input', (e) => {
-    engine.seekTo(Number((e.target as HTMLInputElement).value));
+    const seconds = (e.target as HTMLInputElement).valueAsNumber;
+    if (previewCandidate) seekPreview(seconds);
+    else engine.seekTo(seconds);
   });
+  if (previewCandidate) {
+    document.getElementById('np-prev')?.addEventListener('click', previewPrev);
+    document.getElementById('np-play')?.addEventListener('click', togglePreview);
+    document.getElementById('np-next')?.addEventListener('click', previewNext);
+    document.querySelector('.np-actions')?.addEventListener('click', (event) => {
+      if (!previewCandidate || !(event.target instanceof Element)) return;
+      if (event.target.closest('#np-save')) void saveCandidate(previewCandidate);
+      if (event.target.closest('[data-dl-id]')) void handleDownloadCandidate(previewCandidate);
+    });
+    return;
+  }
   document.getElementById('np-shuffle')?.addEventListener('click', () => engine.setShuffle(!playerState.shuffle));
   document.getElementById('np-prev')?.addEventListener('click', () => void engine.previous('np'));
   document.getElementById('np-play')?.addEventListener('click', () => void engine.togglePlayPause());
@@ -1710,7 +1829,7 @@ function render(): void {
   const queueSheet = root.querySelector('#queue-overlay .sheet');
   if (queueSheet) queueSheet.scrollTop = queueScroll;
   const playingSheet = root.querySelector<HTMLElement>('#np-overlay .sheet');
-  if (playingSheet && playerState.currentTrack) applyCoverColor(playingSheet, playerState.currentTrack);
+  if (playingSheet) applyNowPlayingBackground(playingSheet);
 
   bindDomEvents();
   syncPlaybackDom();
@@ -1721,6 +1840,7 @@ type SwipeSurface = 'sheet' | 'detail' | 'mini';
 function swipeDirection(surface: SwipeSurface, dx: number, dy: number) {
   if (surface === 'sheet') return dy > Math.abs(dx) ? 'down' : null;
   if (surface === 'detail') return dx > Math.abs(dy) * 1.5 ? 'right' : null;
+  if (dy > Math.abs(dx) * 1.2) return 'down';
   if (-dy > Math.abs(dx)) return 'up';
   if (Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'left' : 'right';
   return null;
@@ -1746,6 +1866,7 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => v
     direction = null;
     element.classList.remove('swiping');
     element.style.removeProperty('transform');
+    element.style.removeProperty('opacity');
   }
 
   element.addEventListener('touchstart', (event) => {
@@ -1775,7 +1896,10 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => v
     }
 
     if (event.cancelable) event.preventDefault();
-    if (surface === 'sheet') {
+    if (surface === 'mini' && direction === 'down') {
+      element.style.transform = `translateY(${dy}px)`;
+      element.style.opacity = String(Math.max(0, 1 - dy / 110));
+    } else if (surface === 'sheet') {
       element.style.transform = `translateY(${dy}px)`;
     } else if (surface === 'detail') {
       element.style.transform = `translateX(${dx * 0.4}px)`;
@@ -1804,8 +1928,17 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => v
       if (dx > 75) goBack?.();
     } else if (swipe === 'up') {
       if (-dy > 35) document.getElementById('mini-open')?.click();
+    } else if (swipe === 'down') {
+      if (dy > 45) {
+        // Закрываем и приостановленный плеер, чтобы под превью не появилась вторая плашка.
+        if (playerState.currentTrack) engine.stop();
+        if (previewCandidate) stopPreview();
+      }
     } else if (Math.abs(dx) > 55) {
-      if (swipe === 'left') void engine.next('mini-next');
+      if (previewCandidate) {
+        if (swipe === 'left') previewNext();
+        else previewPrev();
+      } else if (swipe === 'left') void engine.next('mini-next');
       else void engine.previous('mini-prev');
     }
   }, { passive: false });
@@ -2235,22 +2368,23 @@ function bindDomEvents(): void {
 
   document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const id = btn.dataset.previewId;
-      const cand = (collection?.items ?? searchResults).find((c) => c.id === id);
-      if (cand) void handleTogglePreview(cand);
+      const items = collection?.items ?? searchResults;
+      const index = items.findIndex((c) => c.id === btn.dataset.previewId);
+      if (index < 0) return;
+      previewQueue = [...items];
+      if (previewCandidate?.id === items[index].id) {
+        previewIndex = index;
+        togglePreview();
+      } else {
+        void playPreview(index);
+      }
     });
   });
 
   document.querySelectorAll<HTMLElement>('[data-save-id]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       const candidate = (collection?.items ?? searchResults).find((c) => c.id === btn.dataset.saveId);
-      if (!candidate) return;
-      try {
-        await storage.saveRemoteTrack(candidate);
-        await refreshLibrary(true);
-      } catch {
-        showToast('Не удалось добавить трек в медиатеку', 'err');
-      }
+      if (candidate) void saveCandidate(candidate);
     });
   });
 
@@ -2371,13 +2505,13 @@ engine.subscribe((state) => {
   }
   const prev = playerState;
   playerState = state;
-  if (state.status === 'playing' && prev.status !== 'playing' && previewCandidate) stopPreview();
+  if ((state.status === 'loading' || state.status === 'playing') && prev.status !== state.status && previewCandidate) stopPreview();
   if (state.status === 'error' && prev.status !== 'error' && state.errorMessage) {
     showToast(state.errorMessage, 'err');
   }
 
   const changedTrack = prev.currentTrack?.id !== state.currentTrack?.id;
-  if (changedTrack && showNowPlaying) syncNowPlayingTrack();
+  if (changedTrack && showNowPlaying && !previewCandidate) syncNowPlayingTrack();
   if (lyricsTrackId === state.currentTrack?.id) syncLyrics?.(state.currentTime);
 
   if (showQueue && (changedTrack || prev.currentIndex !== state.currentIndex ||
@@ -2401,7 +2535,7 @@ engine.subscribe((state) => {
     }
   }
   if (changedTrack || prev.status !== state.status) syncPlaybackDom();
-  else updateProgressDomOnly(state);
+  else if (!previewCandidate) updateProgressDomOnly(state);
 });
 
 diagLog.subscribe((entries) => {
