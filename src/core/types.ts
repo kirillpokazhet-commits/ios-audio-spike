@@ -1,6 +1,10 @@
 export interface LocalTrack {
   id: string;
   sourceTrackId?: string;
+  isDownloaded?: boolean;
+  remoteSourceId?: string;
+  remoteDownloadUrl?: string;
+  remoteCoverUrl?: string;
   sha256?: string;
   title: string;
   artist: string;
@@ -14,6 +18,11 @@ export interface LocalTrack {
   lyricsPlain?: string;
   lyricsSynced?: string;
   addedAt: number;
+}
+
+// У треков, добавленных до появления стриминга, нет флага isDownloaded.
+export function isDownloaded(track: Pick<LocalTrack, 'isDownloaded' | 'opfsPath'>): boolean {
+  return track.isDownloaded !== false && Boolean(track.opfsPath);
 }
 
 export interface Playlist {

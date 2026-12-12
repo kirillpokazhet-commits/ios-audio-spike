@@ -1,4 +1,5 @@
-import type { IAudioEnginePort, PlayerStateListener } from '../../core/ports/IAudioEnginePort';
+import type { IAudioEnginePort, PlayerStateListener, ResolveRemoteStreamUrl } from '../../core/ports/IAudioEnginePort';
+import { isDownloaded } from '../../core/types';
 import type { IStoragePort } from '../../core/ports/IStoragePort';
 import type { LocalTrack, PlaybackStatus, PlayerStateSnapshot, RepeatMode, TransitionMode } from '../../core/types';
 import { diagLog } from '../../core/logger';
@@ -37,12 +38,13 @@ export class Html5AudioEngine implements IAudioEnginePort {
   private currentObjectUrl: string | null = null;
   private preloadedNext: { index: number; trackId: string; objectUrl: string } | null = null;
   private preloadVersion = 0;
+  private playVersion = 0;
   private isTransitioning = false;
   private lastPositionSyncTs = 0;
 
   private listeners = new Set<PlayerStateListener>();
 
-  constructor(storage: IStoragePort) {
+  constructor(storage: IStoragePort, private readonly resolveRemoteStreamUrl: ResolveRemoteStreamUrl) {
     this.storage = storage;
     this.audio = document.createElement('audio');
     this.audio.preload = 'auto';
@@ -86,7 +88,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     });
 
     this.audio.addEventListener('pause', () => {
-      if (this.isTransitioning) return;
+      if (this.isTransitioning || this.status === 'error') return;
       if (this.status !== 'idle') {
         this.status = 'paused';
         this.updateMediaPlaybackState('paused');
@@ -135,7 +137,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
     this.audio.addEventListener('error', () => {
       const code = this.audio.error?.code ?? 'unknown';
-      const msg = this.audio.error?.message || `HTMLMediaError code=${code}`;
+      const msg = this.currentObjectUrl ? this.audio.error?.message || `HTMLMediaError code=${code}`
+        : 'Поток недоступен. Проверьте подключение и настройки источника.';
       this.status = 'error';
       this.errorMessage = msg;
       diagLog.log('ERROR', `Audio error: ${msg}`);
@@ -237,7 +240,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     if (this.activeQueue.length <= 1 || this.currentIndex < 0) return this.clearPreload();
     const nextIdx = (this.currentIndex + 1) % this.activeQueue.length;
     const nextTrack = this.activeQueue[nextIdx];
-    if (!nextTrack) return;
+    if (!nextTrack || !isDownloaded(nextTrack)) return this.clearPreload();
 
     if (this.preloadedNext && this.preloadedNext.trackId === nextTrack.id && this.preloadedNext.index === nextIdx) {
       return;
@@ -310,13 +313,12 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
   syncTrackMetadata(track: LocalTrack): void {
     // Оба порядка очереди используют одни и те же объекты, включая повторы.
-    const { title, artist, album } = track;
     for (const entry of this.originalQueue) {
-      if (entry.id === track.id) Object.assign(entry, { title, artist, album });
+      if (entry.id === track.id) Object.assign(entry, track);
     }
     const current = this.activeQueue[this.currentIndex];
     if (current?.id === track.id) void this.updateMediaMetadata(current, this.currentIndex);
-    this.notify();
+    this.queueChanged();
   }
 
   removeFromQueue(index: number): void {
@@ -385,6 +387,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     const track = this.activeQueue[index];
     const startMs = performance.now();
 
+    const version = ++this.playVersion;
     this.preloadVersion++;
     this.isTransitioning = true;
     this.status = 'loading';
@@ -394,26 +397,32 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.notify();
 
     try {
-      let objectUrl: string;
+      let url: string;
       let usedPreload = false;
+      const local = isDownloaded(track);
 
-      if (this.preloadedNext && this.preloadedNext.trackId === track.id && this.preloadedNext.index === index) {
-        objectUrl = this.preloadedNext.objectUrl;
+      if (!local) {
+        this.clearPreload();
+        url = this.resolveRemoteStreamUrl(track);
+      } else if (this.preloadedNext && this.preloadedNext.trackId === track.id && this.preloadedNext.index === index) {
+        url = this.preloadedNext.objectUrl;
         this.preloadedNext = null;
         usedPreload = true;
       } else {
         const file = await this.storage.getTrackPlayableFile(track);
-        objectUrl = URL.createObjectURL(file);
+        if (version !== this.playVersion) return;
+        url = URL.createObjectURL(file);
       }
 
       const prevUrl = this.currentObjectUrl;
-      this.currentObjectUrl = objectUrl;
+      this.currentObjectUrl = local ? url : null;
+      this.revokeDelayed(prevUrl);
 
-      this.audio.src = objectUrl;
+      this.audio.src = url;
       this.audio.load();
       await this.audio.play();
+      if (version !== this.playVersion) return;
 
-      this.revokeDelayed(prevUrl);
       const elapsed = (performance.now() - startMs).toFixed(0);
       diagLog.log('AUDIO', `Старт "${track.artist} — ${track.title}" (${reason}, preload=${usedPreload}) за ${elapsed} мс`);
 
@@ -422,19 +431,24 @@ export class Html5AudioEngine implements IAudioEnginePort {
       this.syncPositionState(true);
       void this.preloadNextTrack();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (version !== this.playVersion) return;
+      this.audio.pause();
+      const msg = isDownloaded(track) ? String(err) : 'Не удалось запустить поток. Проверьте сеть и настройки источника.';
       this.status = 'error';
       this.errorMessage = msg;
       diagLog.log('ERROR', `playIndex error: ${msg}`);
     } finally {
-      this.isTransitioning = false;
-      this.notify();
+      if (version === this.playVersion) {
+        this.isTransitioning = false;
+        this.notify();
+      }
     }
   }
 
   async togglePlayPause(): Promise<void> {
     if (this.activeQueue.length === 0) return;
 
+    if (this.status === 'error') return this.playIndex(this.currentIndex, 'retry');
     if (this.currentIndex < 0) {
       await this.playIndex(0, 'initial-play');
       return;
@@ -480,6 +494,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
   }
 
   stop(): void {
+    this.playVersion++;
+    this.isTransitioning = false;
     this.audio.pause();
     this.audio.removeAttribute('src');
     this.audio.load();

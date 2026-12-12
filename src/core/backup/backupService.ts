@@ -1,23 +1,13 @@
 import type { IStoragePort } from '../ports/IStoragePort';
-import type { LocalTrack, Playlist } from '../types';
+import { isDownloaded, type LocalTrack, type Playlist } from '../types';
+import { remoteCandidate } from '../sources/remoteTrack';
 import { computeBlobSha256 } from '../hash';
 import { diagLog } from '../logger';
 import { buildZipStoreBlob, readZipEntries, type ZipWriteEntry } from './zipUtil';
 
 export type ShareOutcome = 'shared' | 'downloaded' | 'cancelled';
 
-export interface BackupTrackEntry {
-  id: string;
-  sourceTrackId?: string;
-  sha256?: string;
-  title: string;
-  artist: string;
-  album: string;
-  fileName: string;
-  mimeType: string;
-  sizeBytes: number;
-  durationSec: number;
-  addedAt: number;
+export interface BackupTrackEntry extends Omit<LocalTrack, 'opfsPath' | 'coverOpfsPath'> {
   archiveAudioPath?: string;
   archiveCoverPath?: string;
 }
@@ -158,6 +148,17 @@ export async function exportTrackToFiles(track: LocalTrack, storage: IStoragePor
   return outcome;
 }
 
+function portableMetadata(track: BackupTrackEntry) {
+  return {
+    sourceTrackId: track.sourceTrackId,
+    remoteSourceId: track.remoteSourceId,
+    remoteDownloadUrl: track.remoteDownloadUrl,
+    remoteCoverUrl: track.remoteCoverUrl,
+    lyricsPlain: track.lyricsPlain,
+    lyricsSynced: track.lyricsSynced,
+  };
+}
+
 function buildManifest(
   tracks: LocalTrack[],
   playlists: Playlist[],
@@ -169,7 +170,8 @@ function buildManifest(
     const paths = archivePathMap?.get(t.id);
     return {
       id: t.id,
-      sourceTrackId: t.sourceTrackId,
+      ...portableMetadata(t),
+      isDownloaded: isDownloaded(t),
       sha256: t.sha256,
       title: t.title,
       artist: t.artist,
@@ -248,6 +250,7 @@ export async function exportFullLibraryBackup(
 
   for (let i = 0; i < tracks.length; i++) {
     const t = tracks[i];
+    if (!isDownloaded(t)) continue;
     onProgress?.(`Сбор файлов ${i + 1}/${tracks.length}...`);
 
     const ext = guessExtFromMime(t.mimeType, t.fileName);
@@ -516,7 +519,7 @@ export async function restoreFromBackupFiles(
                 audioBlob,
                 {
                   id: newId,
-                  sourceTrackId: meta.sourceTrackId,
+                  ...portableMetadata(meta),
                   sha256,
                   title: meta.title,
                   artist: meta.artist,
@@ -596,7 +599,7 @@ export async function restoreFromBackupFiles(
   for (const m of manifests) {
     for (const t of m.tracks) {
       if (t.sha256) manifestBySha.set(t.sha256, t);
-      manifestByName.set(t.fileName.toLowerCase(), t);
+      if (t.fileName) manifestByName.set(t.fileName.toLowerCase(), t);
     }
   }
 
@@ -620,7 +623,7 @@ export async function restoreFromBackupFiles(
       const fallback = parseArtistTitle(file.name);
       const saved = await storage.saveAudioFile(file, {
         id: crypto.randomUUID ? crypto.randomUUID() : `rst-${Date.now()}-${Math.random()}`,
-        sourceTrackId: matchedMeta?.sourceTrackId,
+        ...(matchedMeta && portableMetadata(matchedMeta)),
         sha256,
         title: matchedMeta?.title || fallback.title,
         artist: matchedMeta?.artist || fallback.artist,
@@ -637,8 +640,32 @@ export async function restoreFromBackupFiles(
     }
   }
 
-  // Восстанавливаем плейлисты из всех найденных манифестов
+  // Облачные треки не имеют файлов и SHA-256. Связываем их с плейлистами по исходному ID.
+  const bySource = new Map((await storage.listTracks()).map((track) => [track.sourceTrackId, track]));
   for (const manifest of manifests) {
+    for (const meta of manifest.tracks) {
+      if (meta.isDownloaded !== false || idMap.has(meta.id)) continue;
+      const candidate = remoteCandidate(meta);
+      if (!candidate) {
+        summary.failedFiles++;
+        continue;
+      }
+      try {
+        const existing = bySource.get(candidate.id);
+        const saved = existing || await storage.saveRemoteTrack(candidate);
+        idMap.set(meta.id, saved.id);
+        if (existing) {
+          summary.skippedDuplicates++;
+        } else {
+          bySource.set(candidate.id, saved);
+          summary.restoredTracks++;
+          if (meta.lyricsPlain || meta.lyricsSynced) await storage.saveTrackLyrics(saved.id, meta);
+        }
+      } catch (err) {
+        summary.failedFiles++;
+        diagLog.log('ERROR', `Ошибка восстановления "${meta.title}": ${String(err)}`);
+      }
+    }
     onProgress?.('Восстановление плейлистов...');
     summary.restoredPlaylists += await mergeManifestPlaylists(manifest, storage, idMap);
   }

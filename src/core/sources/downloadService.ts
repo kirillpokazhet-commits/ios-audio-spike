@@ -2,7 +2,7 @@ import type { IStoragePort } from '../ports/IStoragePort';
 import type { ExternalTrackCandidate, LocalTrack } from '../types';
 import type { ISourceProvider, SourceConfig } from './ISourceProvider';
 import { fetchEnrichedCover } from './metadataEnricher';
-import { computeBlobSha256 } from '../hash';
+import { sourceFields } from './remoteTrack';
 import { diagLog } from '../logger';
 
 export interface DownloadProgress {
@@ -21,8 +21,10 @@ export async function downloadCandidateToLibrary(
   provider: ISourceProvider,
   config: SourceConfig,
   storage: IStoragePort,
-  onProgress?: (p: DownloadProgress) => void
+  onProgress?: (p: DownloadProgress) => void,
+  trackId?: string
 ): Promise<DownloadResult> {
+  if (provider.requiresRelay && !config.relayUrl.trim()) throw new Error('Укажите Relay URL в настройках');
   const url = provider.buildDownloadRequestUrl(candidate, config);
   diagLog.log('SEARCH', `Скачивание "${candidate.artist} — ${candidate.title}" (${provider.name})...`);
 
@@ -71,38 +73,38 @@ export async function downloadCandidateToLibrary(
     audioBlob = await res.blob();
   }
 
-  const sha256 = await computeBlobSha256(audioBlob);
-  if (sha256) {
-    const existing = await storage.findTrackBySha256(sha256);
-    if (existing) {
-      diagLog.log(
-        'OPFS',
-        `Скачанный трек "${candidate.artist} — ${candidate.title}" совпал по SHA-256 с "${existing.artist} — ${existing.title}"`
-      );
-      return { track: existing, duplicate: true };
+  const enriched = await coverPromise;
+  let coverBlob = enriched.coverBlob;
+  if (!coverBlob && candidate.coverUrl) {
+    try {
+      const image = await fetch(candidate.coverUrl);
+      if (image.ok && image.headers.get('content-type')?.startsWith('image/')) coverBlob = await image.blob();
+    } catch {
+      // Отсутствие обложки не должно мешать скачиванию.
     }
   }
-
-  const { coverBlob, album } = await coverPromise;
   const safeBase = `${candidate.artist} - ${candidate.title}`.replace(/[\\/:*?"<>|]+/g, '').trim() || 'track';
   const id = crypto.randomUUID ? crypto.randomUUID() : `dl-${Date.now()}-${Math.random()}`;
   const mime = audioBlob.type || 'audio/mpeg';
-  const ext = mime.includes('mp4') || mime.includes('m4a') ? '.m4a' : mime.includes('webm') ? '.webm' : '.mp3';
-
+  const ext = /mp4|m4a/.test(mime) ? 'm4a' : mime.match(/webm|wav|flac|ogg|aac/)?.[0] ?? 'mp3';
+  const fileName = `${safeBase}.${ext}`;
+  if (trackId) {
+    const track = await storage.attachDownloadedFileToTrack(trackId, audioBlob, fileName, mime, coverBlob);
+    return { track, duplicate: false };
+  }
   const saved = await storage.saveAudioFile(
     audioBlob,
     {
       id,
-      sourceTrackId: candidate.id,
-      sha256,
+      ...sourceFields(candidate),
       title: candidate.title,
       artist: candidate.artist,
-      album: album || candidate.album || provider.name,
-      fileName: `${safeBase}${ext}`,
+      album: enriched.album || candidate.album || provider.name,
+      fileName,
       mimeType: mime,
       durationSec: candidate.durationSec,
     },
     coverBlob
   );
-  return { track: saved, duplicate: false };
+  return { track: saved, duplicate: saved.id !== id };
 }
