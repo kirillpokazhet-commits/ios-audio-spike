@@ -1,5 +1,8 @@
 import imusicCatalog from '../relay/collections.json';
 import './styles.css';
+import { bindSwipe } from './ui/swipe';
+import { icon } from './ui/icons';
+import { esc, formatBytes, formatTime } from './ui/format';
 import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
 import { clearOfflineArtwork } from './adapters/pwa/artworkGenerator';
@@ -334,27 +337,6 @@ function saveConfig(cfg: SourceConfig): boolean {
 }
 
 let sourceConfig: SourceConfig = loadConfig();
-
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '0:00';
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
-  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
-  return `${(bytes / 1024).toFixed(0)} KB`;
-}
-
-function esc(str: string): string {
-  return str
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
 
 function guessMimeType(file: Pick<File, 'name' | 'type'>): string {
   if (file.type && file.type !== 'application/octet-stream') return file.type;
@@ -753,53 +735,6 @@ function getPlaylistTracks(pl: Playlist): LocalTrack[] {
   return pl.trackIds.map((id) => map.get(id)).filter((t): t is LocalTrack => Boolean(t));
 }
 
-const icons = {
-  lock: '<rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
-  lyrics: '<path d="M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H9l-5 3v-3a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3Z"/><path d="M7 8h10M7 13h7"/>',
-  spark: '<path d="M10 3Q10 12 2 13Q10 14 10 22Q11 14 19 13Q11 12 10 3ZM19 2v6m-3-3h6"/>',
-  chart: '<path d="M4 20v-6m5 6V9m5 11V3m5 17V7" stroke-width="3"/>',
-  mic: '<rect x="8" y="2" width="8" height="13" rx="4"/><path d="M4 11a8 8 0 0 0 16 0M12 19v3"/>',
-  bolt: '<path d="M14 2 4 14h7l-1 8 10-13h-7Z" fill="currentColor"/>',
-  disc: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M5 12a7 7 0 0 1 7-7m7 7a7 7 0 0 1-7 7"/>',
-  wave: '<path d="M2 10v4m4-8v12m4-15v18m4-13v8m4-11v14m4-9v4"/>',
-  filter: '<path d="M3 6h18M6 12h12m-9 6h6"/>',
-  more: '<g fill="currentColor" stroke="none"><circle cx="4" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="20" cy="12" r="1.9"/></g>',
-  queue: '<path d="M3 5h18M3 12h8M3 19h8"/><path d="m15 10 6 5-6 5Z" fill="currentColor"/>',
-  playNext: '<path d="M3 12h18M3 18h18M3 3l6 3-6 3Z M13 6h8"/>',
-  queueEnd: '<path d="M3 5h18M3 11h18M3 18h8m6.5-3.5v7M14 18h7"/>',
-  sort: '<path d="M3 5h12M3 11h8M3 17h5m10-8v12m-4-4 4 4 4-4"/>',
-  edit: '<path d="m4 15 12-12a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1Zm10-10 5 5"/>',
-  remove: '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
-  refresh: '<path d="M20 10a8.5 8.5 0 1 0-.6 6M20 4v6h-6"/>',
-  note: '<path fill="currentColor" stroke="none" d="M20 2.9c0-.9-.6-1.3-1.5-1.1L7.7 4c-.8.2-1.2.6-1.2 1.5v10.1l-2.7.6C.1 17 .6 22.4 5 21.7c2.4-.4 3.2-1.8 3.2-4.1V9l10.1-2.1v6.6l-2.7.6c-3.8.9-3.1 6.3 1.2 5.5 2.4-.4 3.2-1.8 3.2-4.1Z"/>',
-  folder: '<path d="M2 7V5.8C2 4.8 2.8 4 3.8 4H9l2.5 2.5h8.7c1 0 1.8.8 1.8 1.8v9.9c0 1-.8 1.8-1.8 1.8H3.8c-1 0-1.8-.8-1.8-1.8ZM2 9.5h20"/>',
-  search: '<circle cx="10.3" cy="10.3" r="7.6"/><path d="m16 16 5.5 5.5"/>',
-  settings: '<path d="m9.9 2-.6 2.4-1.6.7-2.2-1.2-2.6 3 1.3 2.2-.6 1.5-2 .7v3.1l2.4.7.7 1.5-1 2 2.8 2.4 2.2-1.3 1.4.5.7 2h3.1l.7-2.3 1.6-.7 2 1.1 2.6-2.8-1.2-2.1.6-1.6 2.2-.7V9.8L20 9.1l-.7-1.5 1-2-2.8-2.3-2.2 1.3-1.5-.5-.7-2.1Z"/><circle cx="12" cy="12" r="3.5"/>',
-  play: '<path fill="currentColor" stroke="none" d="M5 4.4c0-1.8 1.4-2.5 2.9-1.6l12.4 7.6c1.3.8 1.3 2.4 0 3.2L7.9 21.2C6.4 22.1 5 21.4 5 19.6Z"/>',
-  pause: '<g fill="currentColor" stroke="none"><rect x="4.5" y="3" width="5.5" height="18" rx="1.4"/><rect x="14" y="3" width="5.5" height="18" rx="1.4"/></g>',
-  stop: '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/>',
-  next: '<path fill="currentColor" stroke="none" d="M1 5.8Q1 4 2.7 5l8.1 5.5V5.8q0-1.8 1.7-.8l10 6.1q1.4.9 0 1.8l-10 6.1q-1.7 1-1.7-.8v-4.7L2.7 19Q1 20 1 18.2Z"/>',
-  shuffle: '<path d="M2 6h2.5c7.5 0 7.5 12 15 12H22m-3-3 3 3-3 3M2 18h2.5c2.5 0 4-1.3 5.5-3.3m4-5.4C15.5 7.3 17 6 19.5 6H22m-3-3 3 3-3 3"/>',
-  repeat: '<path d="M3 11v-1a5 5 0 0 1 5-5h12m-3-3 3 3-3 3m4 5v1a5 5 0 0 1-5 5H4m3 3-3-3 3-3"/>',
-  download: '<path d="M12 2v13m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>',
-  share: '<path d="M12 15V2M8 6l4-4 4 4M7 9H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2h-2"/>',
-  plus: '<path d="M12 4v16M4 12h16"/>',
-  addPlaylist: '<path d="M3 5h15M3 11h9M3 17h6m8-5v9m-4.5-4.5h9"/>',
-  close: '<path d="m5 5 14 14M5 19 19 5"/>',
-  trash: '<path d="M3 6h18M9 5V3h6v2M5 6l1 14q.1 1.5 1.8 1.5h8.4q1.7 0 1.8-1.5l1-14M10 10v7m4-7v7"/>',
-  back: '<path d="m15.5 4-8 8 8 8"/>',
-  heart: '<path fill="currentColor" d="M12 21C9 18.5 2 14 2 8.6 2 3 8.5 1 12 6c3.5-5 10-3 10 2.6C22 14 15 18.5 12 21Z"/>',
-  globe: '<circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/>',
-  loading: '<path d="M21 12a9 9 0 1 1-9-9"/>',
-  check: '<path d="m3.5 12 5.5 5.5L20.5 6"/>',
-  archive: '<rect x="2" y="3" width="20" height="5" rx="1.3"/><path d="M4 8v11q0 2 2 2h12q2 0 2-2V8m-11 4h6"/>',
-  document: '<path d="M14 2H6q-2 0-2 2v16q0 2 2 2h12q2 0 2-2V8Zm0 0v6h6M8 13h8m-8 4h6"/>',
-};
-
-function icon(name: keyof typeof icons): string {
-  return `<svg class="icon icon-${name}" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
-}
-
 function trackCoverUrl(track: LocalTrack): string | undefined {
   return isDownloaded(track) ? storage.covers.peek(track.id) : track.remoteCoverUrl;
 }
@@ -1092,7 +1027,7 @@ const cards: CollectionCard[] = [
   { id: 'electronic', title: 'Electronic', source: 'audius', genre: 'Electronic' },
   { id: 'hiphop', title: 'Hip-Hop / Rap', source: 'audius', genre: 'Hip-Hop/Rap' },
 ];
-const cardIcons: Record<string, keyof typeof icons> = {
+const cardIcons: Record<string, Parameters<typeof icon>[0]> = {
   new: 'spark', top: 'chart', rap: 'mic', pop: 'heart', rock: 'bolt', dance: 'disc',
   week: 'globe', electronic: 'wave', hiphop: 'mic',
 };
@@ -1307,7 +1242,13 @@ function createMiniPlayer(preview: boolean): HTMLElement {
   mini.querySelector('#preview-seek')?.addEventListener('input', (event) => {
     seekPreview((event.target as HTMLInputElement).valueAsNumber);
   });
-  bindSwipe(mini, 'mini');
+  bindSwipe(mini, 'mini', (direction) => {
+    if (direction === 'up') return mini.querySelector<HTMLElement>('#mini-open')?.click();
+    if (direction === 'down') return previewCandidate ? stopPreview() : engine.stop();
+    if (previewCandidate) return direction === 'left' ? previewNext() : previewPrev();
+    if (direction === 'left') void engine.next('mini-next');
+    else void engine.previous('mini-prev');
+  });
   mini.addEventListener('click', (event) => {
     if (event.target instanceof Element && event.target.closest('button, input')) return;
     if (showNowPlaying) return;
@@ -2004,116 +1945,6 @@ function render(): void {
   observeCovers(root);
   bindDomEvents();
   syncPlaybackDom();
-}
-
-type SwipeSurface = 'sheet' | 'detail' | 'mini';
-
-function swipeDirection(surface: SwipeSurface, dx: number, dy: number) {
-  if (surface === 'sheet') return dy > Math.abs(dx) ? 'down' : null;
-  if (surface === 'detail') return dx > Math.abs(dy) * 1.5 ? 'right' : null;
-  if (dy > Math.abs(dx) * 1.2) return 'down';
-  if (-dy > Math.abs(dx)) return 'up';
-  if (Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'left' : 'right';
-  return null;
-}
-
-function dismissSheet(sheet: HTMLElement): void {
-  const overlay = sheet.closest<HTMLElement>('.overlay');
-  sheet.classList.add('dismissing');
-  // При уменьшенном движении перехода нет, и шторка закроется сразу.
-  const transitions = sheet.getAnimations().map((animation) => animation.finished);
-  void Promise.allSettled(transitions).then(() => {
-    if (overlay?.isConnected) overlay.click();
-  });
-}
-
-function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => void): void {
-  let start: Touch | null = null;
-  let direction: ReturnType<typeof swipeDirection> = null;
-
-  function reset(): void {
-    start = null;
-    if (!direction) return;
-    direction = null;
-    element.classList.remove('swiping');
-    element.style.removeProperty('transform');
-    element.style.removeProperty('opacity');
-  }
-
-  element.addEventListener('touchstart', (event) => {
-    reset();
-    if (event.touches.length !== 1 || element.classList.contains('dismissing')) return;
-    if (event.target instanceof Element && event.target.closest('input, select, textarea, .log-box, #lyrics-panel')) return;
-    if (surface === 'sheet' && element.scrollTop > 0) return;
-    start = event.touches[0];
-  }, { passive: true });
-
-  element.addEventListener('touchmove', (event) => {
-    if (!start) return;
-    const touch = event.touches[0];
-    if (event.touches.length !== 1 || touch.identifier !== start.identifier) return reset();
-    if (surface === 'sheet' && element.scrollTop > 0) return reset();
-
-    const dx = touch.clientX - start.clientX;
-    const dy = touch.clientY - start.clientY;
-    // Не перехватываем тап и не превращаем начатую прокрутку в свайп.
-    if (!direction && Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
-    const current = swipeDirection(surface, dx, dy);
-    if (!current || (direction && current !== direction)) return reset();
-    if (!direction) {
-      direction = current;
-      element.closest('.overlay')?.classList.remove('opening');
-      element.classList.add('swiping');
-    }
-
-    if (event.cancelable) event.preventDefault();
-    if (surface === 'mini' && direction === 'down') {
-      element.style.transform = `translateY(${dy}px)`;
-      element.style.opacity = String(Math.max(0, 1 - dy / 110));
-    } else if (surface === 'sheet') {
-      element.style.transform = `translateY(${dy}px)`;
-    } else if (surface === 'detail') {
-      element.style.transform = `translateX(${dx * 0.4}px)`;
-    } else {
-      const offset = direction === 'up' ? dy : dx;
-      const axis = direction === 'up' ? 'Y' : 'X';
-      element.style.transform = `translate${axis}(${Math.max(-24, Math.min(24, offset * 0.25))}px)`;
-    }
-  }, { passive: false });
-
-  element.addEventListener('touchend', (event) => {
-    if (!start || !direction) return reset();
-    const touch = event.changedTouches[0];
-    if (event.touches.length || touch.identifier !== start.identifier) return reset();
-    const dx = touch.clientX - start.clientX;
-    const dy = touch.clientY - start.clientY;
-    const swipe = direction;
-    if (surface === 'sheet' && element.scrollTop > 0) return reset();
-    reset();
-    if (event.cancelable) event.preventDefault();
-    if (swipe !== swipeDirection(surface, dx, dy)) return;
-
-    if (surface === 'sheet') {
-      if (dy > 90) dismissSheet(element);
-    } else if (surface === 'detail') {
-      if (dx > 75) goBack?.();
-    } else if (swipe === 'up') {
-      if (-dy > 35) document.getElementById('mini-open')?.click();
-    } else if (swipe === 'down') {
-      if (dy > 45) {
-        if (previewCandidate) stopPreview();
-        else engine.stop();
-      }
-    } else if (Math.abs(dx) > 55) {
-      if (previewCandidate) {
-        if (swipe === 'left') previewNext();
-        else previewPrev();
-      } else if (swipe === 'left') void engine.next('mini-next');
-      else void engine.previous('mini-prev');
-    }
-  }, { passive: false });
-
-  element.addEventListener('touchcancel', reset, { passive: true });
 }
 
 function bindQueueEvents(): void {
