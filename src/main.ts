@@ -3,7 +3,8 @@ import './styles.css';
 import { captureFormState } from './ui/formState';
 import { bindSwipe } from './ui/swipe';
 import { ProgressiveList } from './ui/progressiveList';
-import { sortOptions, type LibrarySort, artistKey, artistName, trackCount, groupArtists, selectTracks, trackRow } from './ui/library';
+import { type LibraryView, type LibrarySort, groupKey, artistName, albumName, trackCount, groupLibrary, filterTracks, selectTracks, trackRow } from './ui/library';
+import { libraryPage, playlistPage, playlistIndex } from './ui/libraryPages';
 import { icon } from './ui/icons';
 import { esc, formatBytes, formatTime } from './ui/format';
 import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
@@ -94,8 +95,10 @@ let playerState: PlayerStateSnapshot = engine.getState();
 let logs: DiagnosticLogEntry[] = diagLog.getEntries();
 
 let libraryFilter = '';
-let libraryView: 'tracks' | 'artists' = 'tracks';
-let selectedArtist: string | null = null;
+let playlistFilter = '';
+let groupScroll = 0;
+let libraryView: LibraryView = 'tracks';
+let selectedGroup: string | null = null;
 let filterOpen = false;
 const SORT_KEY = 'gem_music_library_sort_v1';
 let librarySort: LibrarySort = 'recent';
@@ -304,7 +307,8 @@ const refreshLibrary = libraryRefresh(async () => {
   if (syncQueueIfIdle && playerState.queueLength === 0 && tracks.length > 0) {
     engine.setQueue(tracks);
   }
-  if (downloadsOnly) updateLibraryResults();
+  const firstTrack = document.querySelector('#library-results [data-empty-action]') && libraryScope().length;
+  if (downloadsOnly && !firstTrack) updateLibraryResults();
   else render();
 });
 
@@ -692,7 +696,8 @@ function findLocalBySourceId(sourceTrackId: string): LocalTrack | undefined {
 }
 
 function getPlaylistTracks(pl: Playlist): LocalTrack[] {
-  return pl.trackIds.map((id) => tracksById.get(id)).filter((t): t is LocalTrack => Boolean(t));
+  const items = pl.trackIds.map((id) => tracksById.get(id)).filter((t): t is LocalTrack => Boolean(t));
+  return filterTracks(items, playlistFilter);
 }
 
 function trackCoverUrl(track: LocalTrack): string | undefined {
@@ -765,7 +770,7 @@ function libraryScope(): LocalTrack[] {
 }
 
 function getLibraryTracks(scope = libraryScope()): LocalTrack[] {
-  return selectTracks(scope, selectedArtist, libraryFilter, librarySort);
+  return selectTracks(scope, selectedGroup, libraryFilter, librarySort, libraryView);
 }
 
 const list = new ProgressiveList();
@@ -791,14 +796,15 @@ function renderLibraryResults(visible: LocalTrack[], scope: LocalTrack[], artist
     </div>`;
   }
   if (!artistCards) return renderTracks(visible);
-  const groups = groupArtists(visible, scope);
+  const groups = groupLibrary(visible, scope, libraryView);
+  const albums = libraryView === 'albums';
   return list.render(groups.length, (i) => {
     const [artist, { first, count }] = groups[i];
-    return `<button type="button" class="pl-card artist-card" data-artist="${esc(artist)}">
+    return `<button type="button" class="pl-card artist-card${albums ? ' album-card' : ''}" data-artist="${esc(artist)}">
       <span class="cover">${renderCover(first)}</span>
       <span class="track-meta">
-        <span class="track-title">${esc(artistName(first))}</span>
-        <span class="track-sub">${trackCount(count)}</span>
+        <span class="track-title">${esc(albums ? albumName(first) : artistName(first))}</span>
+        <span class="track-sub">${albums ? esc(artistName(first)) + ' · ' : ''}${trackCount(count)}</span>
       </span>
       ${icon('back')}
     </button>`;
@@ -842,7 +848,7 @@ function updateLibraryResults(): void {
   });
   list.disconnect();
   unobserveCovers(results);
-  results.innerHTML = renderLibraryResults(visible, scope, libraryView === 'artists' && !selectedArtist);
+  results.innerHTML = renderLibraryResults(visible, scope, libraryView !== 'tracks' && !selectedGroup);
   markPlaying(results);
   observeCovers(results);
   mountList();
@@ -850,114 +856,47 @@ function updateLibraryResults(): void {
 
 function renderLibraryTab(): string {
   const scope = libraryScope();
-  if (selectedArtist !== null && !scope.some((track) => artistKey(track) === selectedArtist)) selectedArtist = null;
+  if (selectedGroup !== null && !scope.some(track => groupKey(track, libraryView) === selectedGroup)) selectedGroup = null;
   const visible = getLibraryTracks(scope);
-  const artistDetail = selectedArtist !== null;
-  const artistCards = libraryView === 'artists' && !artistDetail;
+  const detail = selectedGroup !== null;
+  return libraryPage({
+    scope, visible, detail, libraryView, librarySort, libraryFilter, filterOpen,
+    results: renderLibraryResults(visible, scope, libraryView !== 'tracks' && !detail),
+  });
+}
 
-  return `
-    <div class="page${artistDetail ? ' artist-detail' : ''}">
-      ${artistDetail ? `
-      <div class="action-bar artist-heading">
-        <button id="btn-artist-back" class="sm">${icon('back')} Назад</button>
-        <strong>${esc(artistName(visible[0]))}</strong>
-      </div>` : `
-      <button id="btn-home-open-search" class="home-search-btn" type="button">
-        ${icon('search')}
-        <span>Найти музыку...</span>
-      </button>`}
-
-      ${artistCards ? '' : `<div class="action-bar">
-        <button id="btn-play-all" class="primary" ${visible.length === 0 ? 'disabled' : ''}>${icon('play')} Слушать всё</button>
-        <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
-      </div>`}
-
-      ${scope.length && !artistDetail ? `
-        <div class="library-tools">
-          <div class="library-toolbar">
-            <div class="library-segments" role="group" aria-label="Вид медиатеки">
-              <button data-library-view="tracks" aria-pressed="${libraryView === 'tracks'}">Треки</button>
-              <button data-library-view="artists" aria-pressed="${libraryView === 'artists'}">Исполнители</button>
-            </div>
-            <span class="library-count">${trackCount(visible.length)}</span>
-            ${artistCards ? '' : `<label class="sort-picker" title="${sortOptions[librarySort]}">
-              ${icon('sort')} <span>${librarySort === 'recent' ? 'Сортировка' : librarySort === 'title' ? 'Название' : 'Исполнитель'}</span>
-              <select id="lib-sort" aria-label="Сортировка">
-                ${Object.entries(sortOptions).map(([value, label]) =>
-                  `<option value="${value}" ${librarySort === value ? 'selected' : ''}>${label}</option>`).join('')}
-              </select>
-            </label>`}
-            <button id="lib-filter-toggle" aria-controls="lib-filter" aria-expanded="${filterOpen}" aria-label="Фильтр по трекам" title="Поиск по моим трекам">${icon('filter')}</button>
-          </div>
-          <div class="filter-panel" ${filterOpen ? '' : 'inert'}>
-            <div><input id="lib-filter" class="text-input" type="search" placeholder="Поиск по моим трекам" aria-label="Поиск по моим трекам" value="${esc(libraryFilter)}" /></div>
-          </div>
-        </div>` : ''}
-
-      <div id="library-results">${renderLibraryResults(visible, scope, artistCards)}</div>
-    </div>
-  `;
+function playlistResults(items: LocalTrack[], pl: Playlist): string {
+  if (items.length) return renderTracks(items, true);
+  if (playlistFilter.trim()) return `<div class="empty-state" role="status">В плейлисте ничего не найдено.
+    <button data-clear-playlist>Сбросить поиск</button></div>`;
+  return `<div class="empty-state"><span class="pl-art ${pl.isSystem ? 'favorites' : ''}">${icon(pl.isSystem ? 'heart' : 'folder')}</span>
+    <h2>Здесь пока нет треков</h2>Откройте меню «…» у песни в медиатеке и выберите «Добавить в плейлист».
+    <button data-go-library>К медиатеке</button></div>`;
 }
 
 function renderPlaylistsTab(): string {
-  if (selectedPlaylistId) {
-    const pl = playlists.find((p) => p.id === selectedPlaylistId);
-    if (!pl) {
-      selectedPlaylistId = null;
-      return renderPlaylistsTab();
-    }
-    const plTracks = getPlaylistTracks(pl);
-    return `
-      <div class="page playlist-detail">
-        <div class="action-bar playlist-title">
-          <button id="btn-pl-back" class="sm">${icon('back')} Назад</button>
-          <strong style="font-size:17px;flex:1">${esc(pl.name)} (${plTracks.length})</strong>
-          ${!pl.isSystem ? `
-            <button id="btn-pl-rename" class="sm" aria-label="Переименовать плейлист" title="Переименовать">${icon('edit')}</button>
-            <button id="btn-pl-delete" class="sm danger" aria-label="Удалить плейлист" title="Удалить">${icon('trash')}</button>` : ''}
-        </div>
-        ${!pl.isSystem ? `<form id="pl-rename-form" hidden>
-          <input id="pl-rename-input" class="text-input" value="${esc(pl.name)}" aria-label="Новое название плейлиста" required />
-          <button type="submit" class="primary" aria-label="Сохранить название">${icon('check')}</button>
-          <button type="button" id="pl-rename-cancel" aria-label="Отменить">${icon('close')}</button>
-        </form>` : ''}
-        <div class="action-bar">
-          <button id="btn-pl-play" class="primary" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('play')} Играть</button>
-          <button id="btn-pl-shuffle" ${plTracks.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
-        </div>
-        ${
-          plTracks.length === 0
-            ? `<div class="empty-state">В этом плейлисте пока пусто.<br/>Нажмите <b>${icon('addPlaylist')} «Добавить в плейлист»</b> у любого трека в Медиатеке или Поиске.</div>`
-            : renderTracks(plTracks, true)
-        }
-      </div>
-    `;
+  const pl = playlists.find(p => p.id === selectedPlaylistId);
+  if (!pl) {
+    selectedPlaylistId = null;
+    return playlistIndex(playlists);
   }
+  const items = getPlaylistTracks(pl);
+  return playlistPage(pl, playlistFilter, items.length, playlistResults(items, pl));
+}
 
-  return `
-    <div class="page">
-      <div class="input-row">
-        <input id="new-pl-name" class="text-input" type="text" placeholder="Название нового плейлиста..." />
-        <button id="btn-create-pl" class="primary">${icon('plus')} Создать</button>
-      </div>
-      <div class="track-list">
-        ${playlists
-          .map(
-            (pl) => `
-            <div class="pl-card" data-select-pl="${esc(pl.id)}">
-              <span class="pl-art ${pl.isSystem ? 'favorites' : ''}">${icon(pl.isSystem ? 'heart' : 'folder')}</span>
-              <div>
-                <div class="track-title">${esc(pl.name)}</div>
-                <div class="track-sub">${pl.trackIds.length} треков</div>
-              </div>
-              ${icon('back')}
-            </div>
-          `
-          )
-          .join('')}
-      </div>
-    </div>
-  `;
+function updatePlaylistResults(): void {
+  const pl = playlists.find(p => p.id === selectedPlaylistId);
+  const results = document.getElementById('pl-results');
+  if (!pl || !results) return;
+  const items = getPlaylistTracks(pl);
+  document.getElementById('pl-count')!.textContent = trackCount(items.length);
+  document.querySelectorAll<HTMLButtonElement>('#btn-pl-play, #btn-pl-shuffle').forEach(b => b.disabled = !items.length);
+  list.disconnect();
+  unobserveCovers(results);
+  results.innerHTML = playlistResults(items, pl);
+  markPlaying(results);
+  observeCovers(results);
+  mountList();
 }
 
 type CollectionCard = {
@@ -2131,6 +2070,7 @@ function bindDomEvents(): void {
     collection = null;
     activeTab = 'search';
     selectedPlaylistId = null;
+    selectedGroup = null;
     render();
     const input = document.getElementById('search-input') as HTMLInputElement | null;
     if (input) input.focus();
@@ -2142,7 +2082,7 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextTab = btn.dataset.tab as TabId;
-      if (nextTab === activeTab && !selectedArtist && !selectedPlaylistId && !collection) {
+      if (nextTab === activeTab && !selectedGroup && !selectedPlaylistId && !collection) {
         if (window.scrollY > 4) window.scrollTo(0, 0);
         else if (activeTab === 'search') document.getElementById('search-input')?.focus();
         else if (activeTab === 'library' || activeTab === 'downloaded') {
@@ -2162,7 +2102,7 @@ function bindDomEvents(): void {
         libraryView = 'tracks';
       }
       selectedPlaylistId = null;
-      selectedArtist = null;
+      selectedGroup = null;
       render();
       window.scrollTo(0, 0);
     });
@@ -2171,13 +2111,14 @@ function bindDomEvents(): void {
   // Library events
   document.querySelectorAll<HTMLButtonElement>('[data-library-view]').forEach((button) => {
     button.addEventListener('click', () => {
-      libraryView = button.dataset.libraryView === 'artists' ? 'artists' : 'tracks';
+      libraryView = button.dataset.libraryView as LibraryView;
       render();
     });
   });
   document.getElementById('btn-artist-back')?.addEventListener('click', () => {
-    selectedArtist = null;
+    selectedGroup = null;
     render();
+    window.scrollTo(0, groupScroll);
   });
 
   document.getElementById('btn-play-all')?.addEventListener('click', () => {
@@ -2226,6 +2167,21 @@ function bindDomEvents(): void {
   });
 
   // Playlists events
+  const playlistSearch = document.querySelector<HTMLInputElement>('#pl-filter');
+  playlistSearch?.addEventListener('input', () => {
+    playlistFilter = playlistSearch.value;
+    updatePlaylistResults();
+  });
+  document.getElementById('pl-results')?.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest('[data-clear-playlist]') && playlistSearch) {
+      playlistFilter = playlistSearch.value = '';
+      updatePlaylistResults();
+      playlistSearch.focus();
+    } else if (event.target.closest('[data-go-library]')) {
+      document.querySelector<HTMLButtonElement>('[data-tab=library]')?.click();
+    }
+  });
   const renameForm = document.querySelector<HTMLFormElement>('#pl-rename-form');
   const renameInput = document.querySelector<HTMLInputElement>('#pl-rename-input');
   if (renameForm && renameInput) {
@@ -2252,19 +2208,31 @@ function bindDomEvents(): void {
     });
   }
 
-  document.getElementById('btn-create-pl')?.addEventListener('click', async () => {
+  document.getElementById('pl-create')?.addEventListener('submit', async event => {
+    event.preventDefault();
     const input = document.getElementById('new-pl-name') as HTMLInputElement | null;
     const name = input?.value.trim();
-    if (!name) return;
-    await storage.createPlaylist(name);
-    if (input?.value.trim() === name) input.value = '';
-    await refreshLibrary();
+    if (!name) return input?.focus();
+    const create = document.querySelector<HTMLButtonElement>('#btn-create-pl')!;
+    if (create.disabled) return;
+    create.disabled = true;
+    try {
+      await storage.createPlaylist(name);
+      if (input?.value.trim() === name) input.value = '';
+      await refreshLibrary();
+    } catch (error) {
+      showToast(storageError(error), 'err');
+    } finally {
+      create.disabled = false;
+    }
   });
 
   document.querySelectorAll<HTMLElement>('[data-select-pl]').forEach((el) => {
     el.addEventListener('click', () => {
+      playlistFilter = '';
       selectedPlaylistId = el.dataset.selectPl || null;
       render();
+      window.scrollTo(0, 0);
     });
   });
 
@@ -2574,7 +2542,7 @@ function lockApp(): void {
   trackMenuId = null;
   editingTrack = null;
   playlistModalTrackId = null;
-  selectedArtist = null;
+  selectedGroup = null;
   selectedPlaylistId = null;
   lyricsTrackId = null;
   syncLyrics = null;
@@ -2725,7 +2693,8 @@ app?.addEventListener('click', (event) => {
     const pl = playlists.find((p) => p.id === selectedPlaylistId);
     if (pl) playList(getPlaylistTracks(pl), Number(data.playPlIdx));
   } else if (data.artist !== undefined) {
-    selectedArtist = data.artist;
+    groupScroll = window.scrollY;
+    selectedGroup = data.artist;
     render();
     window.scrollTo(0, 0);
   } else if (data.dlId) {

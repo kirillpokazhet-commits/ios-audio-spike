@@ -324,7 +324,7 @@ input[type='file'] { display: none; }
 }
 
 .library-segments button {
-  min-height: 40px;
+  min-height: 44px;
   border-radius: 11px;
   padding: 0 9px;
   background: transparent;
@@ -616,6 +616,17 @@ input[type='file'] { display: none; }
 }
 
 .artist-card .cover { width: 54px; }
+.album-card .cover { border-radius: 8px; }
+button.pl-card { text-align: left; font-weight: 400; }
+.artist-heading small, #pl-count {
+  display: block;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+#pl-results { display: contents; }
+#pl-filter { width: 100%; }
+.empty-state .pl-art { margin: auto; }
 .artist-card .track-meta span { display: block; }
 .artist-heading { align-items: center; }
 .artist-heading strong { flex: 1; font-size: 18px; }
@@ -1206,6 +1217,18 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.32); }
 
 @media (max-width: 520px) {
   .sort-picker > span { display: none; }
+}
+
+@media (max-width: 460px) {
+  .library-segments { flex: 1; }
+  .library-segments button { flex: 1 0 auto; padding-inline: 4px; }
+  .library-count { display: none; }
+}
+
+@media (max-width: 359px) {
+  .library-toolbar { flex-wrap: wrap; }
+  .library-segments { flex-basis: 100%; }
+  .library-count { display: block; margin: 0 auto 0 4px; }
 }
 
 @media (max-width: 370px) {
