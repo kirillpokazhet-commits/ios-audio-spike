@@ -75,11 +75,11 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.bindVisibilityLogging();
   }
 
-  private applyAudioSession(): void {
+  private applyAudioSession(enabled = this.audioSessionEnabled): void {
     const nav = navigator as NavigatorWithAudioSession;
     if (!nav.audioSession) return;
     try {
-      const targetType = this.audioSessionEnabled ? 'playback' : 'auto';
+      const targetType = enabled ? 'playback' : 'auto';
       if (nav.audioSession.type !== targetType) {
         nav.audioSession.type = targetType;
         diagLog.log('AUDIO', `audioSession.type = "${targetType}"`);
@@ -97,6 +97,10 @@ export class Html5AudioEngine implements IAudioEnginePort {
         `visibility=${document.visibilityState} | playing=${playing} | #${this.currentIndex + 1} @ ${this.audio.currentTime.toFixed(1)}s`
       );
     });
+  }
+
+  private get endsQueue(): boolean {
+    return this.repeat === 'off' && this.currentIndex >= 0 && this.currentIndex === this.activeQueue.length - 1;
   }
 
   private bindAudioEvents(): void {
@@ -142,6 +146,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
       if (
         this.transitionMode === 'pre-end' &&
+        // Последний трек без повтора должен доиграть до события ended.
+        !this.endsQueue &&
         !this.isTransitioning &&
         !this.audio.paused &&
         Number.isFinite(this.audio.duration) &&
@@ -162,6 +168,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     });
 
     this.audio.addEventListener('error', () => {
+      if (this.currentIndex < 0) return;
       const code = this.audio.error?.code ?? 'unknown';
       const msg = this.currentObjectUrl ? this.audio.error?.message || `HTMLMediaError code=${code}`
         : 'Поток недоступен. Проверьте подключение и настройки источника.';
@@ -179,10 +186,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
       return;
     }
 
-    if (this.repeat === 'off' && this.currentIndex >= this.activeQueue.length - 1) {
-      this.audio.pause();
-      this.status = 'paused';
-      this.notify();
+    if (this.endsQueue) {
+      this.stop();
       return;
     }
 
@@ -227,6 +232,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
   }
 
   private clearMediaSession(): void {
+    // При передаче управления между плеерами аудиосессия остаётся активной.
+    if (!this.previewActive && this.currentIndex < 0) this.applyAudioSession(false);
     if (!('mediaSession' in navigator)) return;
     setPlaybackActions(null);
     navigator.mediaSession.metadata = null;
@@ -262,7 +269,8 @@ export class Html5AudioEngine implements IAudioEnginePort {
   }
 
   private syncPositionState(force: boolean): void {
-    if (this.previewActive || !('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (this.previewActive || this.currentIndex < 0) return;
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
     const now = performance.now();
     if (!force && now - this.lastPositionSyncTs < 1000) return;
 
