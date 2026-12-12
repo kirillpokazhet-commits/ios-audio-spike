@@ -15,12 +15,14 @@ import { downloadCandidateToLibrary } from './core/sources/downloadService';
 import { remoteCandidate } from './core/sources/remoteTrack';
 import { isDownloaded } from './core/types';
 import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsService';
+import { storageError } from './core/storageError';
 import { computeBlobSha256 } from './core/hash';
 import { checkAuthRequired, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
 import { cleanTag, readAudioTags } from './core/import/tagReader';
 import { archiveFileName, openAlbumArchive } from './core/import/albumArchive';
 import {
-  exportFullLibraryBackup,
+  prepareFullLibraryBackup,
+  shareOrDownloadFile,
   exportPlaylistsJsonBackup,
   exportTrackToFiles,
   restoreFromBackupFiles,
@@ -95,7 +97,8 @@ let searchQuery = '';
 let searchResults: ExternalTrackCandidate[] = [];
 let isSearching = false;
 let searchError: string | null = null;
-let downloadProgressMap = new Map<string, string>();
+const downloads = new Map<string, AbortController>();
+const downloadProgressMap = new Map<string, string>();
 
 let playlistModalTrackId: string | null = null;
 let trackMenuId: string | null = null;
@@ -109,6 +112,10 @@ const lyricsMessages = new Map<string, string>();
 let showSettings = false;
 let backupBusy = false;
 let updatingApp = false;
+let backupParts: File[] = [];
+const sharedParts = new Set<File>();
+let backupIssues: string[] = [];
+let integrityReport: string[] | null = null;
 let backupStatus: string | null = null;
 let toastState: { text: string; kind: 'ok' | 'info' | 'err' } | null = null;
 let toastTimer: number | null = null;
@@ -294,7 +301,7 @@ function loadConfig(): SourceConfig {
       const isOldTempTunnel = savedRelay.includes('trycloudflare.com') || savedRelay.includes('lhr.life');
       cfg = {
         relayUrl: !savedRelay || isOldTempTunnel ? DEFAULT_RELAY_URL : savedRelay,
-        relayToken: parsed.relayToken || '',
+        relayToken: !savedRelay || isOldTempTunnel ? '' : parsed.relayToken || '',
         imusicOrigin: parsed.imusicOrigin || 'https://two.imusic.fm',
       };
       if (isOldTempTunnel || !savedRelay) saveConfig(cfg);
@@ -359,6 +366,7 @@ function parseFileName(fileName: string): { artist: string; title: string } {
 }
 
 async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
+  integrityReport = null;
   const previous = new Map(tracks.map((t) => [t.id, t.opfsPath]));
   tracks = await storage.listTracks();
   playlists = await storage.listPlaylists();
@@ -407,6 +415,7 @@ let importingFiles = false;
 
 async function handleImportFiles(fileList: FileList | null): Promise<void> {
   if (!fileList?.length || importingFiles) return;
+  if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
   importingFiles = true;
   const totals = { added: 0, archived: 0, duplicates: 0, failed: 0 };
   try {
@@ -419,6 +428,8 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
           totals[result.added ? 'added' : 'duplicates']++;
         }
       } catch (error) {
+        if (error instanceof Error && error.name === 'QuotaExceededError') throw error;
+        if (fileList.length === 1) throw error;
         totals.failed++;
         diagLog.log('ERROR', 'Импорт "' + file.name + '": ' + String(error));
       }
@@ -434,7 +445,8 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
     if (summary) showToast(summary, failed ? 'err' : added || archived ? 'ok' : 'info');
   } catch (error) {
     diagLog.log('ERROR', 'Обновление медиатеки после импорта: ' + String(error));
-    showToast('Не удалось обновить медиатеку после импорта', 'err');
+    await refreshLibrary(true).catch(() => {});
+    showToast(storageError(error), 'err', 6500);
   } finally {
     importingFiles = false;
   }
@@ -454,6 +466,7 @@ async function importAlbum(file: File, totals: { archived: number; duplicates: n
       trackIds.add(result.track.id);
       totals[result.added ? 'archived' : 'duplicates']++;
     } catch (error) {
+      if (error instanceof Error && error.name === 'QuotaExceededError') throw error;
       totals.failed++;
       diagLog.log('ERROR', 'Импорт "' + entry.name + '": ' + String(error));
     }
@@ -475,9 +488,33 @@ async function handleExportTrack(trackId: string): Promise<void> {
       showToast(`«${track.title}» скачан`, 'ok');
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
     diagLog.log('ERROR', `Экспорт трека ошибка: ${msg}`);
     showToast(`Ошибка экспорта: ${msg}`, 'err');
+  }
+}
+
+async function checkLibrary(): Promise<void> {
+  if (backupBusy || importingFiles || downloadProgressMap.size) {
+    return showToast('Дождитесь завершения загрузок и импорта');
+  }
+  backupBusy = true;
+  integrityReport = null;
+  backupStatus = 'Проверка медиатеки…';
+  render();
+  try {
+    integrityReport = await storage.checkIntegrity((stage) => {
+      backupStatus = stage;
+      const el = document.getElementById('backup-status-text');
+      if (el) el.textContent = stage;
+    });
+    quota = await storage.getQuotaInfo();
+  } catch (error) {
+    integrityReport = [storageError(error)];
+  } finally {
+    backupBusy = false;
+    backupStatus = null;
+    render();
   }
 }
 
@@ -487,18 +524,17 @@ async function handleFullBackup(): Promise<void> {
   backupStatus = 'Подготовка бэкапа...';
   render();
   try {
-    const res = await exportFullLibraryBackup(storage, (stage) => {
+    backupIssues = [];
+    sharedParts.clear();
+    backupParts = await prepareFullLibraryBackup(storage, (stage) => {
       backupStatus = stage;
       const el = document.getElementById('backup-status-text');
       if (el) el.textContent = stage;
     });
-    if (res.outcome === 'cancelled') {
-      showToast('Сохранение бэкапа отменено', 'info');
-    } else {
-      showToast(`Бэкап готов: ${res.tracksCount} треков (${formatBytes(res.sizeBytes)})`, 'ok', 4500);
-    }
+    showToast('Архив подготовлен. Сохраните все части в «Файлы».', 'ok');
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
+    backupIssues = [msg];
     diagLog.log('ERROR', `Полный бэкап ошибка: ${msg}`);
     showToast(`Ошибка бэкапа: ${msg}`, 'err', 4500);
   } finally {
@@ -519,7 +555,7 @@ async function handlePlaylistsJsonBackup(): Promise<void> {
       showToast('Файл playlists-backup.json сохранён', 'ok');
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
     diagLog.log('ERROR', `Экспорт playlists-backup.json ошибка: ${msg}`);
     showToast(`Ошибка экспорта JSON: ${msg}`, 'err');
   } finally {
@@ -535,12 +571,14 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
   backupStatus = 'Чтение файлов бэкапа...';
   render();
   try {
+    backupIssues = [];
     const summary = await restoreFromBackupFiles(Array.from(fileList), storage, (stage) => {
       backupStatus = stage;
       const el = document.getElementById('backup-status-text');
       if (el) el.textContent = stage;
     });
     await refreshLibrary(true);
+    backupIssues = summary.issues;
     const parts: string[] = [];
     if (summary.restoredTracks > 0) parts.push(`треков +${summary.restoredTracks}`);
     if (summary.restoredPlaylists > 0) parts.push(`плейлистов: ${summary.restoredPlaylists}`);
@@ -552,7 +590,9 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
       5000
     );
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
+    backupIssues = [msg];
+    await refreshLibrary().catch(() => {});
     diagLog.log('ERROR', `Восстановление ошибка: ${msg}`);
     showToast(`Ошибка восстановления: ${msg}`, 'err', 4500);
   } finally {
@@ -621,7 +661,7 @@ async function handleSearch(): Promise<void> {
     }
   } catch (err) {
     searchResults = [];
-    searchError = err instanceof Error ? err.message : String(err);
+    searchError = storageError(err);
     diagLog.log('ERROR', `Поиск ошибка: ${searchError}`);
   } finally {
     if (!searchQuery.trim()) {
@@ -643,13 +683,20 @@ async function saveCandidate(candidate: ExternalTrackCandidate): Promise<void> {
 }
 
 async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promise<void> {
-  if (downloadProgressMap.has(candidate.id)) return;
+  if (downloadProgressMap.has(candidate.id)) {
+    downloads.get(candidate.id)?.abort();
+    return;
+  }
+  if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
+  if (downloadProgressMap.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
   const local = findLocalBySourceId(candidate.id);
   if (local && isDownloaded(local)) return;
   const provider = providers.find((p) => p.id === candidate.sourceId);
   if (!provider) return showToast('Источник трека недоступен', 'err');
 
   searchError = null;
+  const controller = new AbortController();
+  downloads.set(candidate.id, controller);
   downloadProgressMap.set(candidate.id, '0%');
   render();
 
@@ -658,9 +705,17 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
       const label = p.percent !== null ? `${p.percent}%` : formatBytes(p.loadedBytes);
       downloadProgressMap.set(candidate.id, label);
       document.querySelectorAll(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
-        btn.textContent = label;
+        btn.textContent = label + ' ×';
       });
-    }, local?.id);
+    }, local?.id, controller.signal, () => {
+      downloads.delete(candidate.id);
+      downloadProgressMap.set(candidate.id, 'Запись…');
+      document.querySelectorAll<HTMLButtonElement>(`[data-dl-id="${CSS.escape(candidate.id)}"]`).forEach((btn) => {
+        btn.disabled = true;
+        btn.textContent = 'Запись…';
+        btn.setAttribute('aria-label', 'Сохранение трека');
+      });
+    });
     if (previewCandidate?.id === candidate.id) stopPreview();
     downloadProgressMap.delete(candidate.id);
     await refreshLibrary(true);
@@ -669,7 +724,12 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
     }
   } catch (err) {
     downloadProgressMap.delete(candidate.id);
-    const message = `Не удалось скачать "${candidate.title}": ${err instanceof Error ? err.message : String(err)}`;
+    downloads.delete(candidate.id);
+    if (controller.signal.aborted) {
+      render();
+      return showToast('Загрузка отменена');
+    }
+    const message = `Не удалось скачать "${candidate.title}": ${storageError(err)}`;
     diagLog.log('ERROR', message);
     render();
     showToast(message, 'err');
@@ -748,8 +808,10 @@ function renderCover(track: LocalTrack | ExternalTrackCandidate | null): string 
 
 function downloadButton(id: string, withLabel = false): string {
   const progress = downloadProgressMap.get(id);
-  return `<button class="sm primary" data-dl-id="${esc(id)}" title="Скачать" aria-label="Скачать" ${progress ? 'disabled' : ''}>
-    ${progress ? esc(progress) : icon('download') + (withLabel ? ' Скачать' : '')}
+  const cancel = downloads.has(id);
+  const label = cancel ? 'Отменить загрузку' : progress || 'Скачать';
+  return `<button class="sm primary" data-dl-id="${esc(id)}" title="${esc(label)}" aria-label="${esc(label)}" ${progress && !cancel ? 'disabled' : ''}>
+    ${progress ? esc(progress) + (cancel ? ' ×' : '') : icon('download') + (withLabel ? ' Скачать' : '')}
   </button>`;
 }
 
@@ -958,7 +1020,7 @@ function renderPlaylistsTab(): string {
         ${playlists
           .map(
             (pl) => `
-            <div class="pl-card" data-select-pl="${pl.id}">
+            <div class="pl-card" data-select-pl="${esc(pl.id)}">
               <span class="pl-art ${pl.isSystem ? 'favorites' : ''}">${icon(pl.isSystem ? 'heart' : 'folder')}</span>
               <div>
                 <div class="track-title">${esc(pl.name)}</div>
@@ -1656,7 +1718,7 @@ function renderPlaylistPickerModal(): string {
             .map((pl) => {
               const checked = pl.trackIds.includes(track.id);
               return `
-                <div class="check-item ${checked ? 'checked' : ''}" data-toggle-pl="${pl.id}">
+                <div class="check-item ${checked ? 'checked' : ''}" data-toggle-pl="${esc(pl.id)}">
                   <span>${icon(pl.isSystem ? 'heart' : 'folder')} ${esc(pl.name)} (${pl.trackIds.length})</span>
                   <strong>${icon(checked ? 'check' : 'plus')} ${checked ? 'В плейлисте' : 'Добавить'}</strong>
                 </div>
@@ -1671,6 +1733,7 @@ function renderPlaylistPickerModal(): string {
 
 async function updateApp(): Promise<void> {
   if (updatingApp || backupBusy) return;
+  if (importingFiles || downloadProgressMap.size || backupParts.length) return showToast('Завершите загрузки, импорт или экспорт перед обновлением');
   updatingApp = true;
   render();
   try {
@@ -1710,7 +1773,7 @@ function formatLog(): string {
 
 function renderSettingsModal(): string {
   if (!showSettings) return '';
-  const busy = backupBusy || updatingApp;
+  const busy = backupBusy || updatingApp || importingFiles || downloadProgressMap.size > 0;
   const logText = formatLog();
 
   return `
@@ -1730,7 +1793,8 @@ function renderSettingsModal(): string {
           <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay):</label>
           <input id="cfg-relay" class="text-input" type="url" placeholder="https://personal-music-relay.yourname.workers.dev" value="${esc(sourceConfig.relayUrl)}" />
           <label style="font-size:13px;color:var(--muted)">Личный токен доступа (опционально):</label>
-          <input id="cfg-token" class="text-input" type="password" placeholder="Если задан PERSONAL_TOKEN в Worker" value="${esc(sourceConfig.relayToken)}" />
+          <input id="cfg-token" class="text-input" type="password" placeholder="${sourceConfig.relayToken ? 'Токен сохранён' : 'Если задан PERSONAL_TOKEN в Worker'}" autocomplete="off" data-configured="${Boolean(sourceConfig.relayToken)}" />
+          ${sourceConfig.relayToken ? '<label><input type="checkbox" id="cfg-forget" /> Удалить сохранённый токен</label>' : ''}
           <label style="font-size:13px;color:var(--muted)">Домен-зеркало iMusic:</label>
           <input id="cfg-origin" class="text-input" type="url" value="${esc(sourceConfig.imusicOrigin)}" />
           <button id="cfg-save" class="primary">Сохранить настройки</button>
@@ -1741,26 +1805,39 @@ function renderSettingsModal(): string {
           <div style="font-size:12px;color:var(--muted);line-height:1.4">
             ZIP содержит скачанные аудиофайлы и обложки. Плейлисты и данные всех треков, включая онлайн-треки, сохраняются в <code>playlists-backup.json</code>.
           </div>
+          ${backupIssues.length ? `<div class="banner err" role="alert">${esc(backupIssues.join(' · '))}</div>` : ''}
+          ${backupParts.length ? `
+            <strong>Бэкап подготовлен. Сохраните ${backupParts.length === 1 ? 'архив' : 'все части'} в «Файлы».</strong>
+            ${backupParts.map((file, index) => `<button data-backup-part="${index}" ${busy ? 'disabled' : ''}>
+              ${icon(sharedParts.has(file) ? 'check' : 'share')} Сохранить ${index + 1}/${backupParts.length} · ${formatBytes(file.size)}
+            </button>`).join('')}
+            <button id="backup-dismiss" ${busy ? 'disabled' : ''}>Завершить экспорт</button>` : ''}
           ${backupStatus ? `<div id="backup-status-text" class="banner">${esc(backupStatus)}</div>` : ''}
           <div class="action-bar">
-            <button id="btn-backup-full" class="primary" ${busy || tracks.length === 0 ? 'disabled' : ''}>${icon('archive')} Полный бэкап (.zip)</button>
+            <button id="btn-backup-full" class="primary" ${busy || backupParts.length || tracks.length === 0 ? 'disabled' : ''}>${icon('archive')} Полный бэкап (.zip)</button>
             <button id="btn-backup-json" ${busy ? 'disabled' : ''}>${icon('document')} playlists-backup.json</button>
           </div>
           <label class="file-btn ${busy ? 'disabled' : ''}" for="restore-backup-input" style="width:100%">
-            ${icon('download')} Восстановить из .zip / playlists-backup.json
+            ${icon('download')} Восстановить из ZIP или JSON. Для набора выберите все части вместе
           </label>
           <input id="restore-backup-input" type="file" multiple ${busy ? 'disabled' : ''} accept=".zip,.json,application/zip,application/json,audio/*,.mp3,.m4a,.wav,.flac,.aac" />
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:8px;font-size:13px">
-          <div>Хранилище OPFS: <b>${quota.opfsSupported ? 'OK' : 'Нет'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
+          <div>OPFS: <b>${quota.opfsSupported ? 'доступно' : 'недоступно'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
+          <div>Доступно примерно: ${quota.quotaBytes ? formatBytes(Math.max(0, quota.quotaBytes - quota.usageBytes)) : 'нет данных'}</div>
+          <div>Постоянное хранение: ${quota.persisted ? 'включено' : 'не подтверждено'}</div>
+          <button id="check-integrity" ${busy || !quota.opfsSupported ? 'disabled' : ''}>Проверить медиатеку</button>
+          ${integrityReport ? integrityReport.length
+            ? `<div class="log-box" role="status">Замечания (${integrityReport.length}):\n${esc(integrityReport.join('\n'))}</div>`
+            : '<div class="ok" role="status">Проверка завершена. Ошибок не найдено.</div>' : ''}
           <div style="display:flex;align-items:center;justify-content:space-between">
             <span>Фоновый переход iOS:</span>
             <button id="set-mode" class="sm">${playerState.transitionMode === 'pre-end' ? 'Pre-end (-0.45s)' : 'Standard (ended)'}</button>
           </div>
         </div>
 
-        <div class="log-box">${esc(logText || 'Лог пуст')}</div>
+        <div class="log-box diagnostic-log">${esc(logText || 'Лог пуст')}</div>
       </div>
     </div>
   `;
@@ -1782,6 +1859,7 @@ function render(): void {
   // Анимируем только новые панели и сообщения.
   const openOverlays = new Set(Array.from(root.querySelectorAll('.overlay'), (el) => el.id));
   const previousToast = root.querySelector('.toast')?.textContent;
+  const settingsScroll = root.querySelector('#set-overlay .sheet')?.scrollTop ?? 0;
   const queueScroll = root.querySelector('#queue-overlay .sheet')?.scrollTop ?? 0;
 
   root.innerHTML = `
@@ -1828,6 +1906,8 @@ function render(): void {
   if (toast && toast.textContent !== previousToast) toast.classList.add('opening');
   const queueSheet = root.querySelector('#queue-overlay .sheet');
   if (queueSheet) queueSheet.scrollTop = queueScroll;
+  const settingsSheet = root.querySelector('#set-overlay .sheet');
+  if (settingsSheet) settingsSheet.scrollTop = settingsScroll;
   const playingSheet = root.querySelector<HTMLElement>('#np-overlay .sheet');
   if (playingSheet) applyNowPlayingBackground(playingSheet);
 
@@ -2219,9 +2299,19 @@ function bindDomEvents(): void {
     el.addEventListener('click', async () => {
       const id = el.dataset.delTrack;
       if (!id) return;
+      const track = tracks.find((entry) => entry.id === id);
+      if (!track) return;
+      const warning = isDownloaded(track) && !remoteCandidate(track)
+        ? ' Файл будет удалён с устройства. Без копии его не восстановить.' : '';
+      if (!confirm('Удалить «' + track.title + '» из медиатеки и всех плейлистов?' + warning)) return;
       trackMenuId = null;
       if (playerState.currentTrack?.id === id) engine.stop();
-      await storage.deleteTrack(id);
+      try {
+        await storage.deleteTrack(id);
+      } catch (err) {
+        render();
+        return showToast(storageError(err), 'err');
+      }
       coverUrls.delete(id);
       coverColors.delete(id);
       removeTrackFromQueue(id);
@@ -2295,6 +2385,7 @@ function bindDomEvents(): void {
 
   document.getElementById('btn-pl-delete')?.addEventListener('click', async () => {
     if (!selectedPlaylistId) return;
+    if (!confirm('Удалить плейлист? Треки останутся в медиатеке.')) return;
     await storage.deletePlaylist(selectedPlaylistId);
     selectedPlaylistId = null;
     await refreshLibrary();
@@ -2441,6 +2532,7 @@ function bindDomEvents(): void {
   });
 
   // Settings modal
+  document.getElementById('check-integrity')?.addEventListener('click', () => void checkLibrary());
   document.getElementById('btn-update-app')?.addEventListener('click', () => void updateApp());
   document.getElementById('btn-lock-app')?.addEventListener('click', lockApp);
   document.getElementById('set-close')?.addEventListener('click', () => {
@@ -2459,13 +2551,53 @@ function bindDomEvents(): void {
     const origin = (document.getElementById('cfg-origin') as HTMLInputElement | null)?.value.trim().replace(/\/+$/, '') || 'https://two.imusic.fm';
     collectionCache.clear();
     collection = null;
-    sourceConfig = { relayUrl: relay, relayToken: token, imusicOrigin: origin };
-    saveConfig(sourceConfig);
+    const forget = document.querySelector<HTMLInputElement>('#cfg-forget')?.checked;
+    const changed = relay !== sourceConfig.relayUrl;
+    try {
+      if (relay) {
+        const url = new URL(relay);
+        if ((url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) ||
+            url.username || url.password || url.search || url.hash) throw new Error();
+      }
+    } catch {
+      return showToast('Проверьте HTTPS-адрес Relay', 'err');
+    }
+    sourceConfig = { relayUrl: relay, relayToken: forget ? '' : token || (changed ? '' : sourceConfig.relayToken), imusicOrigin: origin };
+    if (!saveConfig(sourceConfig)) showToast('Настройки действуют только до перезагрузки', 'err');
+    if (changed || forget) {
+      try { clearRememberedAuth(); } catch { showToast('Не удалось сбросить сохранённый вход', 'err'); }
+    }
     showSettings = false;
     render();
   });
   document.getElementById('set-mode')?.addEventListener('click', () => {
     engine.setTransitionMode(playerState.transitionMode === 'pre-end' ? 'ended' : 'pre-end');
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-backup-part]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const file = backupParts[Number(button.dataset.backupPart)];
+      if (!file || backupBusy) return;
+      backupBusy = true;
+      try {
+        const outcome = await shareOrDownloadFile(file);
+        if (outcome !== 'cancelled') {
+          sharedParts.add(file);
+          showToast('Проверьте наличие архива в «Файлах»');
+        }
+      } catch (err) {
+        showToast(storageError(err), 'err');
+      } finally {
+        backupBusy = false;
+        render();
+      }
+    });
+  });
+  document.getElementById('backup-dismiss')?.addEventListener('click', () => {
+    if (backupBusy || (backupParts.some((file) => !sharedParts.has(file)) &&
+        !confirm('Не все части переданы. Завершить экспорт?'))) return;
+    backupParts = [];
+    sharedParts.clear();
+    render();
   });
   document.getElementById('btn-backup-full')?.addEventListener('click', () => {
     void handleFullBackup();
@@ -2540,7 +2672,7 @@ engine.subscribe((state) => {
 
 diagLog.subscribe((entries) => {
   logs = entries;
-  const box = document.querySelector('.log-box');
+  const box = document.querySelector('.diagnostic-log');
   if (box) box.textContent = formatLog() || 'Лог пуст';
 });
 
@@ -2575,13 +2707,20 @@ function enterLibrary(token?: string): void {
   render();
   if (!libraryStarted) {
     libraryStarted = true;
-    void bootstrap();
+    void bootstrap().catch((error) => {
+      libraryStarted = false;
+      showToast('Медиатека недоступна. ' + storageError(error) + ' Повторите запуск.', 'err', 8000);
+    });
   }
   if (!saved) showToast('Вход действует до перезагрузки страницы. Браузер запретил сохранение.', 'info');
 }
 
 function lockApp(): void {
   authPhase = 'locked';
+  for (const controller of downloads.values()) controller.abort();
+  backupParts = [];
+  sharedParts.clear();
+  backupIssues = [];
   showSettings = false;
   showNowPlaying = false;
   showQueue = false;
@@ -2662,16 +2801,16 @@ function renderLock(message = ''): void {
 
 async function startApp(): Promise<void> {
   const urlToken = takeUrlToken();
-  if (rememberedAuth) {
-    enterLibrary();
-    return;
-  }
   registerSW({
     immediate: true,
     onOfflineReady() {
       diagLog.log('SYSTEM', 'PWA готова к офлайн-работе');
     },
   });
+  if (rememberedAuth) {
+    enterLibrary();
+    return;
+  }
   renderLock();
   const relay = sourceConfig.relayUrl || DEFAULT_RELAY_URL;
   let message = '';

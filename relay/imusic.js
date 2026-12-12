@@ -1,3 +1,4 @@
+import { fetchAllowed } from './upstream.js';
 import collections from './collections.json' with { type: 'json' };
 
 export function decodeHtmlEntities(str) {
@@ -64,7 +65,7 @@ export async function collectionResponse(url, origin, userAgent) {
   if (!item) return { status: 404, body: { error: 'Подборка не найдена' } };
 
   try {
-    const response = await fetch(origin + item.path, {
+    const response = await fetchAllowed(origin + item.path, {
       headers: { 'User-Agent': userAgent, Accept: 'text/html,application/xhtml+xml' },
       signal: AbortSignal.timeout(12000),
     });

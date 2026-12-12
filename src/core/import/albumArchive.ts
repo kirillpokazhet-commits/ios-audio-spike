@@ -15,6 +15,9 @@ function coverPriority(entry: ZipReadEntry): number {
 
 export async function openAlbumArchive(file: Blob) {
   const entries = await readZipEntries(file);
+  if (entries.some((entry) => /(^|\/)(playlists-backup|gem-part)\.json$/.test(entry.name))) {
+    throw new Error('Для резервной копии выберите «Восстановить» в настройках');
+  }
   const folderOf = (entry: ZipReadEntry) => entry.name.replaceAll('\\', '/').split('/').slice(0, -1).join('/');
   const covers = new Map<string, ZipReadEntry>();
   for (const entry of entries) {

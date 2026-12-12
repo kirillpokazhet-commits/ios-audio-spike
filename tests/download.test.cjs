@@ -1,0 +1,48 @@
+require('./load.cjs');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { downloadCandidateToLibrary } = require('../src/core/sources/downloadService.ts');
+const { ImusicProvider } = require('../src/core/sources/ImusicProvider.ts');
+const config = { relayUrl: 'https://relay.invalid', relayToken: 'test-only', imusicOrigin: 'https://two.imusic.fm' };
+const candidate = { id: '1', artist: '', title: '', downloadUrl: 'https://two.imusic.fm/a.mp3' };
+
+async function load(mock, signal) {
+  const original = global.fetch;
+  global.fetch = mock;
+  try {
+    return await downloadCandidateToLibrary(candidate, new ImusicProvider(), config, {
+      saveAudioFile: async (file, meta) => ({ ...meta, sizeBytes: file.size }),
+    }, undefined, undefined, signal);
+  } finally {
+    global.fetch = original;
+  }
+}
+
+test('refuse partial, empty, truncated and disguised HTML downloads', async () => {
+  for (const [body, status, headers] of [
+    ['ID3', 206, { 'content-range': 'bytes 0-2/10' }], ['ID3', 206, {}],
+    ['ID3', 200, { 'content-length': '1000' }], ['', 200, {}], ['<html>', 200, {}],
+  ]) {
+    await assert.rejects(load(async () => new Response(body, { status, headers: { ...headers, 'content-type': 'audio/mpeg' } })));
+  }
+});
+
+test('complete range uses header authentication only', async () => {
+  const result = await load(async (url, options) => {
+    assert.equal(new URL(url).searchParams.has('token'), false);
+    assert.equal(options.headers['X-Personal-Token'], config.relayToken);
+    assert.equal(options.redirect, 'error');
+    return new Response('ID3audio', { status: 206, headers: { 'content-type': 'audio/mpeg', 'content-range': 'bytes 0-7/8' } });
+  });
+  assert.equal(result.track.sizeBytes, 8);
+});
+
+test('network interruption and manual cancellation reject cleanly', async () => {
+  await assert.rejects(load(async () => new Response(new ReadableStream({ start(c) { c.error(Error('offline')); } }))), /offline/);
+  const ctrl = new AbortController();
+  const pending = load((url, options) => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(options.signal.reason));
+  }), ctrl.signal);
+  ctrl.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+});

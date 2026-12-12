@@ -1,3 +1,4 @@
+import { muzonovId } from '../../../relay/muzonov-id.js';
 import Dexie, { type EntityTable } from 'dexie';
 import type { IStoragePort } from '../../core/ports/IStoragePort';
 import { isDownloaded, type ExternalTrackCandidate, type LocalTrack, type Playlist, type StorageQuotaInfo } from '../../core/types';
@@ -10,7 +11,11 @@ const AUDIO_DIR = 'audio';
 const COVERS_DIR = 'covers';
 const FAVORITES_ID = 'sys-favorites';
 
+type StoredFiles = Pick<LocalTrack, 'opfsPath' | 'coverOpfsPath'>;
+type PendingDelete = StoredFiles & { id: string };
+
 class MusicDatabase extends Dexie {
+  pendingDeletes!: EntityTable<PendingDelete, 'id'>;
   tracks!: EntityTable<LocalTrack, 'id'>;
   playlists!: EntityTable<Playlist, 'id'>;
 
@@ -27,6 +32,7 @@ class MusicDatabase extends Dexie {
       tracks: 'id, sourceTrackId, sha256, addedAt, title, artist',
       playlists: 'id, createdAt, name',
     });
+    this.version(4).stores({ pendingDeletes: 'id' });
     this.tracks.hook('reading', (track) => {
       if (track) track.isDownloaded = isDownloaded(track);
       return track;
@@ -36,30 +42,50 @@ class MusicDatabase extends Dexie {
 
 export class OpfsStorageAdapter implements IStoragePort {
   private db = new MusicDatabase();
-  private worker: Worker;
-  private pending = new Map<string, { resolve: (val: number) => void; reject: (err: Error) => void }>();
+  private worker?: Worker;
+  private pending = new Map<string, {
+    resolve: (val: number) => void; reject: (err: Error) => void; timer: number;
+  }>();
   private coverUrlCache = new Map<string, string>();
 
-  constructor() {
-    this.worker = new OpfsWorker();
-    this.worker.onmessage = (e: MessageEvent<{ id: string; ok: boolean; sizeBytes?: number; error?: string }>) => {
-      const { id, ok, sizeBytes, error } = e.data;
-      const waiter = this.pending.get(id);
+  private startWorker(): Worker {
+    const worker = new OpfsWorker();
+    worker.onmessage = ({ data }) => {
+      const waiter = this.pending.get(data.id);
       if (!waiter) return;
-      this.pending.delete(id);
-      if (ok) {
-        waiter.resolve(sizeBytes ?? 0);
-      } else {
-        waiter.reject(new Error(error ?? 'OPFS worker error'));
-      }
+      this.pending.delete(data.id);
+      window.clearTimeout(waiter.timer);
+      if (data.ok) waiter.resolve(data.sizeBytes ?? 0);
+      else waiter.reject(Object.assign(new Error(data.error), { name: data.name }));
     };
+    worker.onerror = worker.onmessageerror = () => this.failWorker(worker, 'Сбой записи в хранилище');
+    return worker;
   }
 
-  private callWorker(payload: Record<string, unknown>): Promise<number> {
-    const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+  private failWorker(worker: Worker, message: string): void {
+    if (this.worker !== worker) return;
+    worker.terminate();
+    this.worker = undefined;
+    for (const task of this.pending.values()) {
+      window.clearTimeout(task.timer);
+      task.reject(new Error(message));
+    }
+    this.pending.clear();
+  }
+
+  private async callWorker(payload: Record<string, unknown>): Promise<number> {
+    const worker = this.worker ??= this.startWorker();
+    const id = crypto.randomUUID();
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ ...payload, id });
+      const timer = window.setTimeout(() => this.failWorker(worker, 'Хранилище не отвечает. Повторите операцию.'), 120000);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        worker.postMessage({ ...payload, id });
+      } catch (error) {
+        window.clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -88,6 +114,14 @@ export class OpfsStorageAdapter implements IStoragePort {
       });
     }
 
+    // Older Relay builds used a shared URL prefix as ID. Preserve each local ID and its playlist links.
+    const old = await this.db.tracks.where('sourceTrackId').startsWith('muzonov:').toArray();
+    for (const track of old) {
+      if (!track.remoteDownloadUrl || /^muzonov:[0-9a-f]{64}$/.test(track.sourceTrackId ?? '')) continue;
+      const sourceTrackId = await muzonovId(track.remoteDownloadUrl).catch(() => null);
+      if (sourceTrackId) await this.db.tracks.update(track.id, { sourceTrackId });
+    }
+    void this.retryDeletes().catch((err) => diagLog.log('ERROR', String(err)));
     const info = await this.getQuotaInfo();
     diagLog.log(
       'OPFS',
@@ -127,7 +161,7 @@ export class OpfsStorageAdapter implements IStoragePort {
     return this.db.tracks.orderBy('addedAt').reverse().toArray();
   }
 
-  async saveRemoteTrack(candidate: ExternalTrackCandidate): Promise<LocalTrack> {
+  async saveRemoteTrack(candidate: ExternalTrackCandidate, addedAt = Date.now()): Promise<LocalTrack> {
     if (!candidate.id || !candidate.sourceId || !candidate.downloadUrl) throw new Error('Нет ссылки на трек');
     return this.db.transaction('rw', this.db.tracks, async () => {
       const existing = await this.db.tracks.where('sourceTrackId').equals(candidate.id).first();
@@ -144,7 +178,7 @@ export class OpfsStorageAdapter implements IStoragePort {
         sizeBytes: 0,
         fileName: '',
         mimeType: '',
-        addedAt: Date.now(),
+        addedAt,
       };
       await this.db.tracks.add(track);
       return track;
@@ -167,24 +201,27 @@ export class OpfsStorageAdapter implements IStoragePort {
         return updated;
       });
     } catch (error) {
-      await this.deleteFiles(files);
+      await this.cleanupFailedWrite(files);
       throw error;
     }
   }
 
   async removeDownload(trackId: string): Promise<LocalTrack> {
-    const track = await this.db.tracks.get(trackId);
-    if (!track || !isDownloaded(track) || !remoteCandidate(track)) {
-      throw new Error('У трека нет источника для повторного скачивания');
-    }
-    const changes = {
-      isDownloaded: false, opfsPath: '', sizeBytes: 0, fileName: '', mimeType: '',
-      sha256: undefined, coverOpfsPath: undefined,
-    };
-    if (!await this.db.tracks.update(trackId, changes)) throw new Error('Трек не найден');
-    await this.deleteFiles(track);
+    const { updated, job } = await this.db.transaction('rw', this.db.tracks, this.db.pendingDeletes, async () => {
+      const track = await this.db.tracks.get(trackId);
+      if (!track || !isDownloaded(track) || !remoteCandidate(track)) {
+        throw new Error('У трека нет источника для повторного скачивания');
+      }
+      const updated = {
+        ...track, isDownloaded: false, opfsPath: '', sizeBytes: 0, fileName: '', mimeType: '',
+        sha256: undefined, coverOpfsPath: undefined,
+      };
+      await this.db.tracks.put(updated);
+      return { updated, job: await this.scheduleDelete(track) };
+    });
     this.releaseCover(trackId);
-    return { ...track, ...changes };
+    await this.finishDelete(job);
+    return updated;
   }
 
   async updateTrackMeta(trackId: string, patch: { title?: string; artist?: string; album?: string }): Promise<void> {
@@ -203,13 +240,21 @@ export class OpfsStorageAdapter implements IStoragePort {
 
   async findTrackBySha256(sha256: string): Promise<LocalTrack | null> {
     if (!sha256) return null;
-    const found = await this.db.tracks.where('sha256').equals(sha256).first();
-    return found ?? null;
+    const matches = await this.db.tracks.where('sha256').equals(sha256).toArray();
+    for (const track of matches) {
+      try {
+        const file = await this.getTrackPlayableFile(track);
+        if (file.size === track.sizeBytes && await computeBlobSha256(file) === sha256) return track;
+      } catch (error) {
+        if (!(error instanceof Error && error.name === 'NotFoundError')) throw error;
+      }
+    }
+    return null;
   }
 
   async saveAudioFile(
     file: File | Blob,
-    meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'>,
+    meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'> & { addedAt?: number },
     coverBlob?: Blob | null
   ): Promise<LocalTrack> {
     if (meta.sourceTrackId) {
@@ -219,7 +264,8 @@ export class OpfsStorageAdapter implements IStoragePort {
       if (track) return this.attachDownloadedFileToTrack(track.id, file, meta.fileName, meta.mimeType, coverBlob);
     }
     const sha256 = meta.sha256 ?? (await computeBlobSha256(file));
-    if (sha256) {
+    const broken = sha256 ? await this.db.tracks.where('sha256').equals(sha256).first() : undefined;
+    if (sha256 && broken) {
       const existing = await this.findTrackBySha256(sha256);
       if (existing) {
         diagLog.log('OPFS', `Дубль по SHA-256 пропущен: "${meta.artist} — ${meta.title}" (уже есть "${existing.title}")`);
@@ -228,12 +274,33 @@ export class OpfsStorageAdapter implements IStoragePort {
     }
 
     const startMs = performance.now();
-    const files = await this.writeFiles(meta.id, file, meta.fileName, coverBlob);
-    const record: LocalTrack = { ...meta, ...files, isDownloaded: true, sha256, addedAt: Date.now() };
+    const files = await this.writeFiles(crypto.randomUUID(), file, meta.fileName, coverBlob);
+    const record: LocalTrack = { ...meta, ...files, isDownloaded: true, sha256, addedAt: meta.addedAt ?? Date.now() };
     try {
-      await this.db.tracks.add(record);
+      if (broken) {
+        // Повторный импорт восстанавливает потерянный файл без смены ID и связей.
+        const repaired = await this.db.transaction('rw', this.db.tracks, this.db.pendingDeletes, async () => {
+          const current = await this.db.tracks.get(broken.id);
+          if (!current || current.opfsPath !== broken.opfsPath) throw new Error('Трек изменился. Повторите импорт');
+          const track = { ...current, ...files, isDownloaded: true, fileName: meta.fileName,
+            mimeType: meta.mimeType, coverOpfsPath: files.coverOpfsPath ?? current.coverOpfsPath };
+          await this.db.tracks.put(track);
+          const job = await this.scheduleDelete({ opfsPath: current.opfsPath,
+            coverOpfsPath: files.coverOpfsPath ? current.coverOpfsPath : undefined });
+          return { track, job };
+        });
+        this.releaseCover(broken.id);
+        await this.finishDelete(repaired.job);
+        return repaired.track;
+      }
+      await this.db.transaction('rw', this.db.tracks, async () => {
+        if (sha256 && await this.db.tracks.where('sha256').equals(sha256).count()) {
+          throw new Error('Этот файл уже импортирован в другом окне');
+        }
+        await this.db.tracks.add(record);
+      });
     } catch (error) {
-      await this.deleteFiles(files);
+      await this.cleanupFailedWrite(files);
       throw error;
     }
     const elapsed = (performance.now() - startMs).toFixed(0);
@@ -250,7 +317,7 @@ export class OpfsStorageAdapter implements IStoragePort {
       sizeBytes = await this.callWorker({ type: 'write', dirName: AUDIO_DIR, fileName: opfsPath, blob: file });
       if (sizeBytes !== file.size) throw new Error('Аудиофайл записан не полностью');
     } catch (error) {
-      await this.deleteFiles({ opfsPath });
+      await this.cleanupFailedWrite({ opfsPath });
       throw error;
     }
 
@@ -265,8 +332,9 @@ export class OpfsStorageAdapter implements IStoragePort {
           blob: coverBlob,
         });
         coverOpfsPath = coverName;
-      } catch {
-        // Обложка опциональна
+      } catch (err) {
+        await this.cleanupFailedWrite({ opfsPath, coverOpfsPath: coverName });
+        throw err;
       }
     }
 
@@ -345,39 +413,102 @@ export class OpfsStorageAdapter implements IStoragePort {
     this.coverUrlCache.delete(trackId);
   }
 
-  async deleteTrack(trackId: string): Promise<void> {
-    const track = await this.db.tracks.get(trackId);
-    if (track) {
-      await this.deleteFiles(track);
-      this.releaseCover(trackId);
-      await this.db.tracks.delete(trackId);
+  private async scheduleDelete({ opfsPath, coverOpfsPath }: StoredFiles): Promise<PendingDelete> {
+    const job = { id: crypto.randomUUID(), opfsPath, coverOpfsPath };
+    await this.db.pendingDeletes.add(job);
+    return job;
+  }
 
-      // Удаляем ID трека из всех плейлистов
-      const pls = await this.db.playlists.toArray();
-      for (const pl of pls) {
-        if (pl.trackIds.includes(trackId)) {
-          pl.trackIds = pl.trackIds.filter((id) => id !== trackId);
-          await this.db.playlists.put(pl);
-        }
-      }
-      diagLog.log('OPFS', `Удалён "${track.title}"`);
+  private async finishDelete(job: PendingDelete): Promise<void> {
+    try {
+      await this.deleteFiles(job);
+      await this.db.pendingDeletes.delete(job.id);
+    } catch (err) {
+      diagLog.log('ERROR', 'Очистка файла отложена: ' + String(err));
     }
   }
 
+  private async cleanupFailedWrite(files: StoredFiles): Promise<void> {
+    try {
+      await this.deleteFiles(files);
+    } catch {
+      await this.scheduleDelete(files).catch((error) => diagLog.log('ERROR', String(error)));
+    }
+  }
+
+  private async retryDeletes(): Promise<void> {
+    for (const job of await this.db.pendingDeletes.toArray()) await this.finishDelete(job);
+  }
+
+  async deleteTrack(trackId: string): Promise<void> {
+    const job = await this.db.transaction('rw', this.db.tracks, this.db.playlists, this.db.pendingDeletes, async () => {
+      const track = await this.db.tracks.get(trackId);
+      if (!track) return;
+      await this.db.tracks.delete(trackId);
+      await this.db.playlists.filter((pl) => pl.trackIds.includes(trackId)).modify((pl) => {
+        pl.trackIds = pl.trackIds.filter((id) => id !== trackId);
+      });
+      if (track.opfsPath || track.coverOpfsPath) return this.scheduleDelete(track);
+    });
+    this.releaseCover(trackId);
+    if (job) await this.finishDelete(job);
+  }
+
   async clearAll(): Promise<void> {
-    await this.callWorker({ type: 'clear', dirName: AUDIO_DIR });
-    await this.callWorker({ type: 'clear', dirName: COVERS_DIR });
-    for (const url of this.coverUrlCache.values()) {
-      URL.revokeObjectURL(url);
+    await this.db.transaction('rw', this.db.tracks, this.db.playlists, this.db.pendingDeletes, async () => {
+      for (const track of await this.db.tracks.toArray()) {
+        if (track.opfsPath || track.coverOpfsPath) await this.scheduleDelete(track);
+      }
+      await this.db.tracks.clear();
+      await this.db.playlists.toCollection().modify({ trackIds: [] });
+    });
+    for (const id of this.coverUrlCache.keys()) this.releaseCover(id);
+    await this.retryDeletes();
+  }
+
+  async checkIntegrity(progress: (status: string) => void): Promise<string[]> {
+    await this.retryDeletes();
+    const tracks = await this.db.tracks.toArray();
+    const ids = new Set(tracks.map((track) => track.id));
+    const issues: string[] = [];
+    const paths = new Set<string>();
+    for (const [index, track] of tracks.entries()) {
+      progress('Проверка ' + (index + 1) + '/' + tracks.length);
+      if (!isDownloaded(track)) {
+        if (!remoteCandidate(track)) issues.push(track.title + ' — нет источника');
+        continue;
+      }
+      paths.add(AUDIO_DIR + '/' + track.opfsPath);
+      if (track.coverOpfsPath) {
+        paths.add(COVERS_DIR + '/' + track.coverOpfsPath);
+        if (!(await this.getTrackCoverBlob(track))?.size) issues.push(track.title + ' — нет обложки');
+      }
+      try {
+        const file = await this.getTrackPlayableFile(track);
+        if (!file.size || file.size !== track.sizeBytes || (track.sha256 && await computeBlobSha256(file) !== track.sha256)) {
+          issues.push(track.title + ' — повреждён файл');
+        } else if (!track.sha256) {
+          issues.push(track.title + ' — нет исходной контрольной суммы');
+        }
+      } catch {
+        issues.push(track.title + ' — файл недоступен');
+      }
     }
-    this.coverUrlCache.clear();
-    await this.db.tracks.clear();
-    const pls = await this.db.playlists.toArray();
-    for (const pl of pls) {
-      pl.trackIds = [];
-      await this.db.playlists.put(pl);
+    for (const pl of await this.db.playlists.toArray()) {
+      if (pl.trackIds.some((id) => !ids.has(id))) issues.push(pl.name + ' — отсутствуют треки');
     }
-    diagLog.log('OPFS', 'Все треки и обложки очищены');
+    const root = await navigator.storage.getDirectory();
+    for (const name of [AUDIO_DIR, COVERS_DIR]) {
+      try {
+        const dir = await root.getDirectoryHandle(name);
+        for await (const key of dir.keys()) {
+          if (!paths.has(name + '/' + key)) issues.push('Файл без записи: ' + name + '/' + key);
+        }
+      } catch (error) {
+        if (!(error instanceof Error && error.name === 'NotFoundError')) throw error;
+      }
+    }
+    return issues;
   }
 
   async listPlaylists(): Promise<Playlist[]> {
@@ -424,14 +555,14 @@ export class OpfsStorageAdapter implements IStoragePort {
   }
 
   async toggleTrackInPlaylist(playlistId: string, trackId: string): Promise<Playlist | null> {
-    const pl = await this.db.playlists.get(playlistId);
-    if (!pl) return null;
-    if (pl.trackIds.includes(trackId)) {
-      pl.trackIds = pl.trackIds.filter((id) => id !== trackId);
-    } else {
-      pl.trackIds = [trackId, ...pl.trackIds];
-    }
-    await this.db.playlists.put(pl);
-    return pl;
+    return this.db.transaction('rw', this.db.playlists, this.db.tracks, async () => {
+      const pl = await this.db.playlists.get(playlistId);
+      if (!pl || !await this.db.tracks.get(trackId)) return null;
+      pl.trackIds = pl.trackIds.includes(trackId)
+        ? pl.trackIds.filter((id) => id !== trackId)
+        : [trackId, ...pl.trackIds];
+      await this.db.playlists.put(pl);
+      return pl;
+    });
   }
 }

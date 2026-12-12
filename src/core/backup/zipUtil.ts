@@ -52,10 +52,23 @@ export interface ZipWriteEntry {
   modifiedAt?: number;
 }
 
+const MAX_DIRECTORY = 32 * 1024 * 1024;
+const MAX_ENTRY = 1024 ** 3;
+export const MAX_MANIFEST = 16 * 1024 * 1024;
+
+export function zipEntryBytes(entry: ZipWriteEntry): number {
+  const name = new TextEncoder().encode(entry.name).length;
+  const size = entry.data instanceof Uint8Array ? entry.data.byteLength : entry.data.size;
+  if (name > 65535 || size > MAX_ENTRY) throw new Error('Слишком большой файл для ZIP: ' + entry.name);
+  return 76 + 2 * name + size;
+}
+
 export async function buildZipStoreBlob(
   entries: ZipWriteEntry[],
   onProgress?: (done: number, total: number) => void
 ): Promise<Blob> {
+  const size = entries.reduce((sum, entry) => sum + zipEntryBytes(entry), 22);
+  if (entries.length >= 65535 || size >= 0xffffffff) throw new Error('Превышен предел ZIP32');
   const encoder = new TextEncoder();
   const parts: BlobPart[] = [];
   const centralParts: Uint8Array[] = [];
@@ -173,7 +186,7 @@ export async function readZipEntries(zipFile: Blob): Promise<ZipReadEntry[]> {
 
   let eocdPos = -1;
   for (let i = tailLen - 22; i >= 0; i--) {
-    if (tailView.getUint32(i, true) === 0x06054b50) {
+    if (tailView.getUint32(i, true) === 0x06054b50 && i + 22 + tailView.getUint16(i + 20, true) === tailLen) {
       eocdPos = i;
       break;
     }
@@ -186,17 +199,25 @@ export async function readZipEntries(zipFile: Blob): Promise<ZipReadEntry[]> {
   const cdSize = tailView.getUint32(eocdPos + 12, true);
   const cdOffset = tailView.getUint32(eocdPos + 16, true);
 
+  if (tailView.getUint32(eocdPos + 4, true) !== 0 || totalEntries === 65535 ||
+      tailView.getUint16(eocdPos + 8, true) !== totalEntries || cdSize > MAX_DIRECTORY ||
+      cdOffset + cdSize !== tailOffset + eocdPos) {
+    throw new Error('Недопустимый каталог ZIP или неподдерживаемый ZIP64');
+  }
   const cdBuf = await zipFile.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
   const cdView = new DataView(cdBuf);
   const cdBytes = new Uint8Array(cdBuf);
   const decoder = new TextDecoder('utf-8');
 
   const result: ZipReadEntry[] = [];
+  const names = new Set<string>();
+  let expanded = 0;
   let ptr = 0;
 
-  for (let i = 0; i < totalEntries && ptr + 46 <= cdBytes.length; i++) {
-    if (cdView.getUint32(ptr, true) !== 0x02014b50) break;
-
+  for (let i = 0; i < totalEntries; i++) {
+    if (ptr + 46 > cdSize || cdView.getUint32(ptr, true) !== 0x02014b50) throw new Error('Повреждён каталог ZIP');
+    if (cdView.getUint16(ptr + 8, true) & 1) throw new Error('Зашифрованный ZIP не поддерживается');
+    const crc = cdView.getUint32(ptr + 16, true);
     const compressionMethod = cdView.getUint16(ptr + 10, true);
     const compressedSize = cdView.getUint32(ptr + 20, true);
     const uncompressedSize = cdView.getUint32(ptr + 24, true);
@@ -208,6 +229,13 @@ export async function readZipEntries(zipFile: Blob): Promise<ZipReadEntry[]> {
     const name = decoder.decode(cdBytes.subarray(ptr + 46, ptr + 46 + nameLen));
     ptr += 46 + nameLen + extraLen + commentLen;
 
+    expanded += uncompressedSize;
+    if (ptr > cdSize || localHeaderOffset + 30 > cdOffset || names.has(name) ||
+        uncompressedSize > MAX_ENTRY || expanded >= 0xffffffff ||
+        (compressionMethod === 0 && compressedSize !== uncompressedSize)) {
+      throw new Error('Размеры или записи ZIP недопустимы: ' + name);
+    }
+    names.add(name);
     if (!name || name.endsWith('/') || name.startsWith('__MACOSX/')) continue;
 
     result.push({
@@ -223,24 +251,39 @@ export async function readZipEntries(zipFile: Blob): Promise<ZipReadEntry[]> {
         const lNameLen = lhView.getUint16(26, true);
         const lExtraLen = lhView.getUint16(28, true);
         const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
-        const rawSlice = zipFile.slice(dataStart, dataStart + compressedSize, mimeType);
-
-        if (compressionMethod === 0) {
-          return rawSlice;
+        if (dataStart + compressedSize > cdOffset || lhView.getUint16(8, true) !== compressionMethod ||
+            decoder.decode(await zipFile.slice(localHeaderOffset + 30, localHeaderOffset + 30 + lNameLen).arrayBuffer()) !== name) {
+          throw new Error('Повреждены границы или имя файла: ' + name);
         }
+        const raw = zipFile.slice(dataStart, dataStart + compressedSize, mimeType);
+        let result = raw;
         if (compressionMethod === 8 && typeof DecompressionStream !== 'undefined') {
-          const decompressed = rawSlice.stream().pipeThrough(new DecompressionStream('deflate-raw'));
-          const blob = await new Response(decompressed).blob();
-          return new Blob([blob], { type: mimeType });
+          let count = 0;
+          const limit = new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller) {
+              count += chunk.byteLength;
+              if (count > uncompressedSize) throw new Error('Превышен размер записи ZIP');
+              controller.enqueue(chunk);
+            },
+          });
+          const stream = raw.stream().pipeThrough(new DecompressionStream('deflate-raw')).pipeThrough(limit);
+          result = (await new Response(stream).blob()).slice(0, undefined, mimeType);
+        } else if (compressionMethod !== 0) {
+          throw new Error('Неподдерживаемый метод сжатия: ' + compressionMethod);
         }
-        throw new Error(`Неподдерживаемый метод сжатия (${compressionMethod}) для "${name}"`);
+        if (result.size !== uncompressedSize || await crc32Blob(result) !== crc) {
+          throw new Error('Ошибка размера или CRC32: ' + name);
+        }
+        return result;
       },
       async getText(): Promise<string> {
+        if (uncompressedSize > MAX_MANIFEST) throw new Error('Манифест слишком большой');
         const blob = await this.getBlob('text/plain;charset=utf-8');
         return blob.text();
       },
     });
   }
 
+  if (ptr !== cdSize) throw new Error('Не совпадает размер каталога ZIP');
   return result;
 }

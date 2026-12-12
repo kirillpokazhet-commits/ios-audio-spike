@@ -1,4 +1,8 @@
-import { collectionResponse, decodeHtmlEntities, parseImusicTracks } from './imusic.js';
+import { collectionResponse, parseImusicTracks } from './imusic.js';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { fetchAllowed, isYouTubeMedia, isAllowedHost, isAllowedMuzonovHost, validMirror } from './upstream.js';
+import { parseMuzonovTracks } from './policy.js';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -46,75 +50,11 @@ function findYtDlpBin() {
 const YT_DLP_BIN = findYtDlpBin();
 
 function setCors(res) {
+  res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range, X-Personal-Token');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type, Content-Range, Accept-Ranges');
-}
-
-function parseMuzonovTracks(html) {
-  const tracks = [];
-  const blocks = html.split(/<div\s+class="top-song\b/i).slice(1);
-  for (const raw of blocks) {
-    const mp3Match = raw.match(/class="mp3-link"[^>]*rel="([^"]+\.mp3[^"]*)"/i);
-    if (!mp3Match) continue;
-
-    const artistMatch = raw.match(/class="[^"]*song-artist[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
-    const titleMatch = raw.match(/class="[^"]*song-song[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
-    const durMatch = raw.match(/<div\s+class="song-size">\s*(\d{1,2}:\d{2})\s*<\/div>/i);
-    const imgMatch = raw.match(/<img[^>]+src="([^"]+)"/i);
-
-    const downloadUrl = decodeHtmlEntities(mp3Match[1]);
-    const artist = artistMatch ? decodeHtmlEntities(artistMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Artist';
-    const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Title';
-
-    let durationSec = 0;
-    if (durMatch) {
-      const [m, s] = durMatch[1].split(':').map(Number);
-      durationSec = (m || 0) * 60 + (s || 0);
-    }
-
-    let coverUrl = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
-    if (coverUrl.includes('no_image')) coverUrl = '';
-    else if (coverUrl.startsWith('/')) coverUrl = `https://muzonov.net${coverUrl}`;
-
-    tracks.push({
-      id: `muzonov:${Buffer.from(downloadUrl).toString('base64').slice(0, 24)}`,
-      sourceId: 'muzonov',
-      title,
-      artist,
-      album: '',
-      durationSec,
-      coverUrl,
-      downloadUrl,
-    });
-  }
-  return tracks;
-}
-
-function isAllowedMuzonovHost(urlStr) {
-  try {
-    const u = new URL(urlStr);
-    return (
-      u.protocol === 'https:' &&
-      (u.hostname.endsWith('muzonov.net') || u.hostname.endsWith('muzave.com'))
-    );
-  } catch {
-    return false;
-  }
-}
-
-function isAllowedHost(urlStr, allowedBase) {
-  try {
-    const u = new URL(urlStr);
-    const base = new URL(allowedBase);
-    return (
-      u.protocol === 'https:' &&
-      (u.hostname === base.hostname || u.hostname.endsWith('.imusic.fm') || u.hostname === 'imusic.fm')
-    );
-  } catch {
-    return false;
-  }
 }
 
 async function resolveYtDirectAudioUrl(videoId) {
@@ -149,13 +89,8 @@ async function pipeUpstreamAudio(upstream, res) {
   if (contentRange) headers['Content-Range'] = contentRange;
 
   res.writeHead(upstream.status === 206 ? 206 : 200, headers);
-  const reader = upstream.body.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) res.write(Buffer.from(value));
-  }
-  res.end();
+  // On an interrupted upstream, close the socket instead of appending JSON to audio.
+  await pipeline(Readable.fromWeb(upstream.body), res);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -178,7 +113,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         mode: 'local-relay',
         authRequired: Boolean(expectedToken),
-        ytDlp: YT_DLP_BIN,
+        ytDlp: Boolean(YT_DLP_BIN),
         defaultOrigin: DEFAULT_ORIGIN,
       })
     );
@@ -200,6 +135,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (!validMirror(baseOrigin)) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Недопустимое зеркало iMusic' }));
+    return;
+  }
   if (reqUrl.pathname === '/api/imusic/collections' || reqUrl.pathname === '/api/imusic/collection') {
     const { status, body } = await collectionResponse(reqUrl, baseOrigin, UA);
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -218,7 +158,7 @@ const server = http.createServer(async (req, res) => {
 
     try {
       const targetUrl = `${baseOrigin}/search/${encodeURIComponent(q)}/`;
-      const upstream = await fetch(targetUrl, {
+      const upstream = await fetchAllowed(targetUrl, {
         headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
       });
       if (!upstream.ok) {
@@ -264,9 +204,9 @@ const server = http.createServer(async (req, res) => {
         const directUrl = await resolveYtDirectAudioUrl(song3YtId);
         const ytHeaders = { 'User-Agent': UA };
         if (req.headers.range) ytHeaders.Range = String(req.headers.range);
-        upstream = await fetch(directUrl, { headers: ytHeaders });
+        upstream = await fetchAllowed(directUrl, { headers: ytHeaders }, isYouTubeMedia);
       } else {
-        upstream = await fetch(target, { headers: upstreamHeaders });
+        upstream = await fetchAllowed(target, { headers: upstreamHeaders });
       }
 
       if (!upstream || !upstream.ok || !upstream.body) {
@@ -281,7 +221,8 @@ const server = http.createServer(async (req, res) => {
 
       await pipeUpstreamAudio(upstream, res);
     } catch (err) {
-      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      if (res.headersSent) return res.destroy();
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: String(err) }));
     }
     return;
@@ -353,7 +294,7 @@ const server = http.createServer(async (req, res) => {
       const upstreamHeaders = { 'User-Agent': UA };
       if (req.headers.range) upstreamHeaders.Range = String(req.headers.range);
 
-      const upstream = await fetch(directUrl, { headers: upstreamHeaders });
+      const upstream = await fetchAllowed(directUrl, { headers: upstreamHeaders }, isYouTubeMedia);
       if (!upstream.ok || !upstream.body) {
         ytUrlCache.delete(videoId);
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -363,7 +304,8 @@ const server = http.createServer(async (req, res) => {
 
       await pipeUpstreamAudio(upstream, res);
     } catch (err) {
-      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      if (res.headersSent) return res.destroy();
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
     }
     return;
@@ -380,9 +322,9 @@ const server = http.createServer(async (req, res) => {
 
     try {
       const targetUrl = `https://muzonov.net/index.php?do=search&subaction=search&story=${encodeURIComponent(q)}`;
-      const upstream = await fetch(targetUrl, {
+      const upstream = await fetchAllowed(targetUrl, {
         headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
-      });
+      }, isAllowedMuzonovHost);
       if (!upstream.ok) {
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: `Muzonov HTTP ${upstream.status}` }));
@@ -390,7 +332,7 @@ const server = http.createServer(async (req, res) => {
       }
       const html = await upstream.text();
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ tracks: parseMuzonovTracks(html) }));
+      res.end(JSON.stringify({ tracks: await parseMuzonovTracks(html) }));
     } catch (err) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: String(err) }));
@@ -411,7 +353,7 @@ const server = http.createServer(async (req, res) => {
       const upstreamHeaders = { 'User-Agent': UA, Referer: 'https://muzonov.net/' };
       if (req.headers.range) upstreamHeaders.Range = String(req.headers.range);
 
-      const upstream = await fetch(target, { headers: upstreamHeaders });
+      const upstream = await fetchAllowed(target, { headers: upstreamHeaders }, isAllowedMuzonovHost);
       if (!upstream.ok || !upstream.body) {
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: `Muzonov download HTTP ${upstream.status}` }));
@@ -419,7 +361,8 @@ const server = http.createServer(async (req, res) => {
       }
       await pipeUpstreamAudio(upstream, res);
     } catch (err) {
-      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      if (res.headersSent) return res.destroy();
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: String(err) }));
     }
     return;
@@ -429,6 +372,6 @@ const server = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ error: 'Not found' }));
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, process.env.PERSONAL_TOKEN?.trim() ? '0.0.0.0' : '127.0.0.1', () => {
   console.log(`Stateless Music Relay listening on http://localhost:${PORT} (yt-dlp: ${YT_DLP_BIN})`);
 });

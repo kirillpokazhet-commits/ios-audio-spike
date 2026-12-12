@@ -1,4 +1,6 @@
-import { collectionResponse, decodeHtmlEntities, parseImusicTracks } from './imusic.js';
+import { collectionResponse, parseImusicTracks } from './imusic.js';
+import { fetchAllowed, isAllowedHost, isAllowedMuzonovHost, validMirror } from './upstream.js';
+import { parseMuzonovTracks } from './policy.js';
 /**
  * Бесплатный Stateless Cloudflare Worker (0 байт хранения, $0/мес).
  * Проксирует поиск и потоковое скачивание с two.imusic.fm (или другого зеркала),
@@ -12,75 +14,23 @@ const UA =
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
+  'Cache-Control': 'private, no-store',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Range, X-Personal-Token',
   'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Range, Accept-Ranges',
 };
 
-function parseMuzonovTracks(html) {
-  const tracks = [];
-  const blocks = html.split(/<div\s+class="top-song\b/i).slice(1);
-  for (const raw of blocks) {
-    const mp3Match = raw.match(/class="mp3-link"[^>]*rel="([^"]+\.mp3[^"]*)"/i);
-    if (!mp3Match) continue;
-
-    const artistMatch = raw.match(/class="[^"]*song-artist[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
-    const titleMatch = raw.match(/class="[^"]*song-song[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
-    const durMatch = raw.match(/<div\s+class="song-size">\s*(\d{1,2}:\d{2})\s*<\/div>/i);
-    const imgMatch = raw.match(/<img[^>]+src="([^"]+)"/i);
-
-    const downloadUrl = decodeHtmlEntities(mp3Match[1]);
-    const artist = artistMatch ? decodeHtmlEntities(artistMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Artist';
-    const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Title';
-
-    let durationSec = 0;
-    if (durMatch) {
-      const [m, s] = durMatch[1].split(':').map(Number);
-      durationSec = (m || 0) * 60 + (s || 0);
-    }
-
-    let coverUrl = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
-    if (coverUrl.includes('no_image')) coverUrl = '';
-    else if (coverUrl.startsWith('/')) coverUrl = `https://muzonov.net${coverUrl}`;
-
-    tracks.push({
-      id: `muzonov:${btoa(downloadUrl).slice(0, 24)}`,
-      sourceId: 'muzonov',
-      title,
-      artist,
-      album: '',
-      durationSec,
-      coverUrl,
-      downloadUrl,
-    });
-  }
-  return tracks;
-}
-
-function isAllowedMuzonovHost(urlStr) {
-  try {
-    const u = new URL(urlStr);
-    return u.protocol === 'https:' && (u.hostname.endsWith('muzonov.net') || u.hostname.endsWith('muzave.com'));
-  } catch {
-    return false;
-  }
-}
-
-function isAllowedHost(urlStr, allowedBase) {
-  try {
-    const u = new URL(urlStr);
-    const base = new URL(allowedBase);
-    return (
-      u.protocol === 'https:' &&
-      (u.hostname === base.hostname || u.hostname.endsWith('.imusic.fm') || u.hostname === 'imusic.fm')
-    );
-  } catch {
-    return false;
-  }
-}
-
 export default {
   async fetch(request, env) {
+    try {
+      return await handleRequest(request, env);
+    } catch {
+      return Response.json({ error: 'Источник недоступен' }, { status: 502, headers: CORS_HEADERS });
+    }
+  },
+};
+
+async function handleRequest(request, env) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -107,6 +57,9 @@ export default {
       return Response.json({ ok: true, authRequired: Boolean(expectedToken) }, { headers: CORS_HEADERS });
     }
 
+    if (!validMirror(baseOrigin)) {
+      return Response.json({ error: 'Недопустимое зеркало iMusic' }, { status: 400, headers: CORS_HEADERS });
+    }
     if (reqUrl.pathname === '/api/imusic/collections' || reqUrl.pathname === '/api/imusic/collection') {
       const { status, body } = await collectionResponse(reqUrl, baseOrigin, UA);
       return Response.json(body, { status, headers: CORS_HEADERS });
@@ -116,7 +69,7 @@ export default {
       const q = (reqUrl.searchParams.get('q') || '').trim();
       if (!q) return Response.json({ tracks: [] }, { headers: CORS_HEADERS });
 
-      const upstream = await fetch(`${baseOrigin}/search/${encodeURIComponent(q)}/`, {
+      const upstream = await fetchAllowed(`${baseOrigin}/search/${encodeURIComponent(q)}/`, {
         headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
       });
       if (!upstream.ok) {
@@ -147,7 +100,7 @@ export default {
           const tid = parsedTarget.searchParams.get('id') || '';
           const q = `${parsedTarget.searchParams.get('artist') || ''} ${parsedTarget.searchParams.get('title') || ''}`.trim();
           if (tid && q) {
-            const refreshRes = await fetch(`${baseOrigin}/search/${encodeURIComponent(q)}/`, {
+            const refreshRes = await fetchAllowed(`${baseOrigin}/search/${encodeURIComponent(q)}/`, {
               headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
             });
             if (refreshRes.ok) {
@@ -177,7 +130,7 @@ export default {
         if (!isAllowedHost(resolvedUrl, baseOrigin)) {
           return Response.json({ error: 'Недопустимый редирект источника' }, { status: 502, headers: CORS_HEADERS });
         }
-        upstream = await fetch(resolvedUrl, { headers: upstreamHeaders });
+        upstream = await fetchAllowed(resolvedUrl, { headers: upstreamHeaders });
       }
 
       const ct = (upstream.headers.get('content-type') || '').toLowerCase();
@@ -203,13 +156,13 @@ export default {
       const q = (reqUrl.searchParams.get('q') || '').trim();
       if (!q) return Response.json({ tracks: [] }, { headers: CORS_HEADERS });
 
-      const upstream = await fetch(`https://muzonov.net/index.php?do=search&subaction=search&story=${encodeURIComponent(q)}`, {
+      const upstream = await fetchAllowed(`https://muzonov.net/index.php?do=search&subaction=search&story=${encodeURIComponent(q)}`, {
         headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
-      });
+      }, isAllowedMuzonovHost);
       if (!upstream.ok) {
         return Response.json({ error: `Muzonov HTTP ${upstream.status}` }, { status: 502, headers: CORS_HEADERS });
       }
-      return Response.json({ tracks: parseMuzonovTracks(await upstream.text()) }, { headers: CORS_HEADERS });
+      return Response.json({ tracks: await parseMuzonovTracks(await upstream.text()) }, { headers: CORS_HEADERS });
     }
 
     if (reqUrl.pathname === '/api/muzonov/download') {
@@ -221,7 +174,7 @@ export default {
       const rangeHeader = request.headers.get('Range');
       if (rangeHeader) upstreamHeaders.Range = rangeHeader;
 
-      const upstream = await fetch(target, { headers: upstreamHeaders });
+      const upstream = await fetchAllowed(target, { headers: upstreamHeaders }, isAllowedMuzonovHost);
       if (!upstream.ok) {
         return Response.json({ error: `Muzonov HTTP ${upstream.status}` }, { status: 502, headers: CORS_HEADERS });
       }
@@ -236,5 +189,4 @@ export default {
     }
 
     return Response.json({ error: 'Not found' }, { status: 404, headers: CORS_HEADERS });
-  },
-};
+}
