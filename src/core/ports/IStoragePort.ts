@@ -1,4 +1,4 @@
-import type { LocalTrack, Playlist, StorageQuotaInfo } from '../types';
+import type { ExternalTrackCandidate, LocalTrack, Playlist, StorageQuotaInfo } from '../types';
 
 export interface IStoragePort {
   init(): Promise<StorageQuotaInfo>;
@@ -6,6 +6,11 @@ export interface IStoragePort {
 
   // Tracks
   listTracks(): Promise<LocalTrack[]>;
+  saveRemoteTrack(candidate: ExternalTrackCandidate): Promise<LocalTrack>;
+  attachDownloadedFileToTrack(
+    trackId: string, audioBlob: Blob, fileName: string, mimeType: string, coverBlob?: Blob | null
+  ): Promise<LocalTrack>;
+  removeDownload(trackId: string): Promise<LocalTrack>;
   updateTrackMeta(trackId: string, patch: { title?: string; artist?: string; album?: string }): Promise<void>;
   saveTrackLyrics(trackId: string, lyrics: Pick<LocalTrack, 'lyricsPlain' | 'lyricsSynced'>): Promise<void>;
   findTrackBySha256(sha256: string): Promise<LocalTrack | null>;
