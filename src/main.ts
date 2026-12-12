@@ -11,6 +11,7 @@ import { InternetArchiveProvider } from './core/sources/InternetArchiveProvider'
 import { deduplicateCandidates } from './core/sources/dedupe';
 import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvider';
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
+import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsService';
 import { computeBlobSha256 } from './core/hash';
 import {
   exportFullLibraryBackup,
@@ -63,6 +64,7 @@ let playerState: PlayerStateSnapshot = engine.getState();
 let logs: DiagnosticLogEntry[] = diagLog.getEntries();
 
 let libraryFilter = '';
+let filterOpen = false;
 const SORT_KEY = 'gem_music_library_sort_v1';
 const sortOptions = { recent: 'Недавние', title: 'По названию (А–Я)', artist: 'По исполнителю (А–Я)' };
 type LibrarySort = keyof typeof sortOptions;
@@ -82,8 +84,13 @@ let downloadProgressMap = new Map<string, string>();
 
 let playlistModalTrackId: string | null = null;
 let trackMenuId: string | null = null;
+let editingTrack: Pick<LocalTrack, 'id' | 'title' | 'artist' | 'album'> | null = null;
 let showQueue = false;
 let showNowPlaying = false;
+let lyricsTrackId: string | null = null;
+let syncLyrics: ((time: number) => void) | null = null;
+const lyricsRequests = new Set<string>();
+const lyricsMessages = new Map<string, string>();
 let showSettings = false;
 let backupBusy = false;
 let updatingApp = false;
@@ -520,6 +527,8 @@ function getPlaylistTracks(pl: Playlist): LocalTrack[] {
 }
 
 const icons = {
+  lyrics: '<path d="M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H9l-5 3v-3a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3Z"/><path d="M7 8h10M7 13h7"/>',
+  filter: '<path d="M3 6h18M6 12h12m-9 6h6"/>',
   more: '<g fill="currentColor" stroke="none"><circle cx="4" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="20" cy="12" r="1.9"/></g>',
   queue: '<path d="M3 5h18M3 12h8M3 19h8"/><path d="m15 10 6 5-6 5Z" fill="currentColor"/>',
   playNext: '<path d="M3 12h18M3 18h18M3 3l6 3-6 3Z M13 6h8"/>',
@@ -574,6 +583,12 @@ function getLibraryTracks(): LocalTrack[] {
     : collator.compare(a[sort], b[sort]) || collator.compare(a.title, b.title));
 }
 
+function trackCount(count: number): string {
+  const last = count % 10;
+  const suffix = count % 100 >= 11 && count % 100 <= 14 ? 'ов' : last === 1 ? '' : last >= 2 && last <= 4 ? 'а' : 'ов';
+  return `${count} трек${suffix}`;
+}
+
 function renderLibraryTab(): string {
   const visible = getLibraryTracks();
 
@@ -589,22 +604,23 @@ function renderLibraryTab(): string {
         <button id="btn-shuffle-all" ${visible.length === 0 ? 'disabled' : ''}>${icon('shuffle')} Вперемешку</button>
       </div>
 
-      <div class="input-row library-tools">
-        ${
-          tracks.length > 0
-            ? `<input id="lib-filter" class="text-input" type="search" placeholder="Фильтр (${tracks.length})" aria-label="Фильтр по скачанным" value="${esc(libraryFilter)}" />
-               <label class="sort-picker" title="${sortOptions[librarySort]}">
-                 ${icon('sort')}
-                 <select id="lib-sort" aria-label="Сортировка">
-                   ${Object.entries(sortOptions).map(([value, label]) =>
-                     `<option value="${value}" ${librarySort === value ? 'selected' : ''}>${label}</option>`).join('')}
-                 </select>
-               </label>`
-            : ''
-        }
-        <label class="file-btn" for="import-files-input">${icon('plus')} Файлы</label>
-        <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac" />
-      </div>
+      ${tracks.length ? `
+        <div class="library-tools">
+          <div class="library-toolbar">
+            <span>${trackCount(visible.length)}</span>
+            <label class="sort-picker" title="${sortOptions[librarySort]}">
+              ${icon('sort')} ${librarySort === 'recent' ? 'Сортировка' : librarySort === 'title' ? 'Название' : 'Исполнитель'}
+              <select id="lib-sort" aria-label="Сортировка">
+                ${Object.entries(sortOptions).map(([value, label]) =>
+                  `<option value="${value}" ${librarySort === value ? 'selected' : ''}>${label}</option>`).join('')}
+              </select>
+            </label>
+            <button id="lib-filter-toggle" aria-controls="lib-filter" aria-expanded="${filterOpen}" aria-label="Фильтр по скачанным" title="Поиск по моим трекам">${icon('filter')}</button>
+          </div>
+          <div class="filter-panel" ${filterOpen ? '' : 'inert'}>
+            <div><input id="lib-filter" class="text-input" type="search" placeholder="Поиск по моим трекам" aria-label="Поиск по моим трекам" value="${esc(libraryFilter)}" /></div>
+          </div>
+        </div>` : ''}
 
       ${
         visible.length === 0
@@ -855,6 +871,92 @@ function applyCoverColor(sheet: HTMLElement, track: LocalTrack): void {
   else image.addEventListener('load', sample, { once: true });
 }
 
+async function loadLyrics(track: LocalTrack): Promise<void> {
+  const { id, title, artist } = track;
+  lyricsRequests.add(id);
+  try {
+    const lyrics = await findLyrics(artist, title, playerState.duration || track.durationSec);
+    const local = tracks.find((t) => t.id === id);
+    if (!local || local.title !== title || local.artist !== artist) return;
+    if (!lyrics) {
+      lyricsMessages.set(id, 'Текст не найден. Проверьте название и исполнителя.');
+      return;
+    }
+    await storage.saveTrackLyrics(id, lyrics);
+    Object.assign(local, lyrics);
+  } catch {
+    lyricsMessages.set(id, 'Не удалось получить или сохранить текст.');
+  } finally {
+    lyricsRequests.delete(id);
+    if (lyricsTrackId === id && playerState.currentTrack?.id === id) renderLyricsPanel();
+  }
+}
+
+function openLyrics(): void {
+  const track = tracks.find((t) => t.id === playerState.currentTrack?.id);
+  if (!track) return;
+  const id = track.id;
+  lyricsTrackId = id;
+  lyricsMessages.delete(id);
+  if (!track.lyricsSynced && !track.lyricsPlain && !lyricsRequests.has(id)) {
+    void loadLyrics(track);
+  }
+  render();
+}
+
+function bindLyricLines(panel: HTMLElement, lines: LyricLine[]): void {
+  panel.innerHTML = lines.map((line, index) =>
+    `<button class="lyric-line" data-line="${index}">${esc(line.text)}</button>`
+  ).join('');
+  const buttons = panel.querySelectorAll<HTMLButtonElement>('.lyric-line');
+  let active = -1;
+  let manualUntil = 0;
+  panel.addEventListener('touchmove', () => { manualUntil = Date.now() + 3000; }, { passive: true });
+  panel.addEventListener('click', (event) => {
+    const button = (event.target as Element).closest<HTMLButtonElement>('[data-line]');
+    if (!button) return;
+    manualUntil = 0;
+    engine.seekTo(lines[Number(button.dataset.line)].time);
+  });
+  // Во время воспроизведения меняем только две строки, не пересоздавая список.
+  syncLyrics = (time) => {
+    let next = active;
+    while (next + 1 < lines.length && lines[next + 1].time <= time) next++;
+    while (next >= 0 && lines[next].time > time) next--;
+    if (next === active) return;
+    buttons[active]?.removeAttribute('aria-current');
+    active = next;
+    const line = buttons[active];
+    line?.setAttribute('aria-current', 'true');
+    if (Date.now() < manualUntil) return;
+    panel.scrollTo({
+      top: line ? line.offsetTop - (panel.clientHeight - line.offsetHeight) / 2 : 0,
+      behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+    });
+  };
+  syncLyrics(playerState.currentTime);
+}
+
+function renderLyricsPanel(): void {
+  syncLyrics = null;
+  const panel = document.getElementById('lyrics-panel');
+  if (!panel) return;
+  const track = tracks.find((t) => t.id === lyricsTrackId);
+  if (!track) return;
+  const lines = parseLrc(track.lyricsSynced ?? '');
+  if (lines.length) {
+    bindLyricLines(panel, lines);
+  } else if (track.lyricsPlain) {
+    panel.textContent = track.lyricsPlain;
+  } else {
+    const message = lyricsMessages.get(track.id);
+    panel.innerHTML = message
+      ? `<div class="lyrics-status">${esc(message)}<button id="lyrics-retry">${icon('refresh')} Повторить</button></div>`
+      : `<div class="lyrics-status" role="status">${icon('loading')} Загрузка текста…</div>`;
+    document.getElementById('lyrics-retry')?.addEventListener('click', openLyrics);
+  }
+}
+
 function renderNowPlayingSheet(): string {
   if (!showNowPlaying || !playerState.currentTrack) return '';
   const cur = playerState.currentTrack;
@@ -870,7 +972,8 @@ function renderNowPlayingSheet(): string {
           <button class="sm" id="np-queue" aria-haspopup="dialog">${icon('queue')} Очередь</button>
           <button class="sm" id="np-close" aria-label="Закрыть">${icon('close')}</button>
         </div>
-        <div class="np-cover">${renderCover(cur)}</div>
+        <div class="np-cover" ${lyricsTrackId ? 'hidden' : ''}>${renderCover(cur)}</div>
+        ${lyricsTrackId ? '<div id="lyrics-panel" aria-label="Текст песни" role="region" tabindex="0"></div>' : ''}
         <div style="text-align:center">
           <div style="font-size:20px;font-weight:700">${esc(cur.title)}</div>
           <div style="font-size:14px;color:var(--muted);margin-top:3px">${esc(cur.artist)}</div>
@@ -887,7 +990,8 @@ function renderNowPlayingSheet(): string {
           <button id="np-next" aria-label="Следующий трек">${icon('next')}</button>
           <button class="sm ${playerState.repeat !== 'off' ? 'toggle-on' : ''}" id="np-repeat" aria-label="Повтор: ${repeatLabel}">${icon('repeat')}<span>${repeatLabel}</span></button>
         </div>
-        <div class="input-row">
+        <div class="input-row np-actions">
+          <button id="np-lyrics" aria-pressed="${Boolean(lyricsTrackId)}">${icon('lyrics')} Текст</button>
           <button id="np-add-pl" style="flex:1">${icon('addPlaylist')} В плейлист</button>
           <button id="np-export-track" style="flex:1">${icon('share')} В «Файлы»</button>
         </div>
@@ -919,11 +1023,30 @@ function renderTrackMenu(): string {
           <button id="play-next">${icon('playNext')} Играть далее</button>
           <button id="queue-end">${icon('queueEnd')} В конец очереди</button>
           <button id="open-queue">${icon('queue')} Очередь</button>
+          <button id="edit-track">${icon('edit')} Редактировать</button>
         </div>
         ${selectedPlaylistId
           ? `<button class="danger" data-rm-from-pl="${esc(track.id)}">${icon('remove')} Убрать из плейлиста</button>`
           : `<button class="danger" data-del-track="${esc(track.id)}">${icon('trash')} Удалить из медиатеки</button>`}
       </div>
+    </div>`;
+}
+
+function renderTrackEditor(): string {
+  if (!editingTrack) return '';
+  const { title, artist, album } = editingTrack;
+  return `
+    <div class="overlay" id="edit-overlay">
+      <form class="sheet" id="track-editor" role="dialog" aria-label="Редактировать трек">
+        <div class="sheet-head">
+          <h2>Редактировать трек</h2>
+          <button type="button" id="edit-cancel">Отмена</button>
+        </div>
+        <label>Название<input class="text-input" name="title" required value="${esc(title)}" /></label>
+        <label>Исполнитель<input class="text-input" name="artist" required value="${esc(artist)}" /></label>
+        <label>Альбом<input class="text-input" name="album" value="${esc(album)}" /></label>
+        <button class="primary" type="submit">${icon('check')} Сохранить</button>
+      </form>
     </div>`;
 }
 
@@ -1041,6 +1164,7 @@ function renderSettingsModal(): string {
         <button id="btn-update-app" ${busy ? 'disabled' : ''}>
           ${updatingApp ? icon('loading') + ' Проверка обновлений…' : icon('refresh') + ' Обновить приложение'}
         </button>
+        <button id="set-import" ${busy ? 'disabled' : ''}>${icon('plus')} Импортировать файлы</button>
 
         <div class="card" style="display:flex;flex-direction:column;gap:10px">
           <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay):</label>
@@ -1085,6 +1209,7 @@ function renderSettingsModal(): string {
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
+  if (!showNowPlaying || lyricsTrackId !== playerState.currentTrack?.id) lyricsTrackId = null;
 
   const titles: Record<TabId, string> = {
     library: 'Моя музыка',
@@ -1101,10 +1226,12 @@ function render(): void {
     <header class="topbar">
       <h1>${titles[activeTab]}</h1>
       <div class="topbar-actions">
+        ${activeTab === 'library' ? `<button class="icon-btn" id="btn-import" title="Импортировать файлы" aria-label="Импортировать файлы">${icon('plus')}</button>` : ''}
         ${activeTab !== 'search' ? `<button class="icon-btn" id="btn-top-search" title="Поиск музыки" aria-label="Поиск музыки">${icon('search')}</button>` : ''}
         <button class="icon-btn" id="btn-settings" title="Настройки" aria-label="Настройки">${icon('settings')}</button>
       </div>
     </header>
+    <input id="import-files-input" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.aac" />
 
     ${activeTab === 'library' ? renderLibraryTab() : activeTab === 'playlists' ? renderPlaylistsTab() : renderSearchTab()}
     ${renderMiniPlayer()}
@@ -1123,6 +1250,7 @@ function render(): void {
 
     ${renderNowPlayingSheet()}
     ${renderTrackMenu()}
+    ${renderTrackEditor()}
     ${renderQueueSheet()}
     ${renderPlaylistPickerModal()}
     ${renderSettingsModal()}
@@ -1177,7 +1305,7 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface): void {
   element.addEventListener('touchstart', (event) => {
     reset();
     if (event.touches.length !== 1 || element.classList.contains('dismissing')) return;
-    if (event.target instanceof Element && event.target.closest('input, select, textarea, .log-box')) return;
+    if (event.target instanceof Element && event.target.closest('input, select, textarea, .log-box, #lyrics-panel')) return;
     if (surface === 'sheet' && element.scrollTop > 0) return;
     start = event.touches[0];
   }, { passive: true });
@@ -1294,8 +1422,56 @@ function bindQueueEvents(): void {
   });
 }
 
+function bindTrackEditor(): void {
+  document.getElementById('edit-track')?.addEventListener('click', () => {
+    const track = tracks.find((t) => t.id === trackMenuId);
+    if (!track) return;
+    const { id, title, artist, album } = track;
+    editingTrack = { id, title, artist, album };
+    trackMenuId = null;
+    render();
+    const input = document.querySelector<HTMLInputElement>('#track-editor [name=title]');
+    input?.focus();
+    input?.select();
+  });
+  const form = document.querySelector<HTMLFormElement>('#track-editor');
+  if (!form) return;
+  const cancel = () => {
+    editingTrack = null;
+    render();
+  };
+  document.getElementById('edit-cancel')?.addEventListener('click', cancel);
+  document.getElementById('edit-overlay')?.addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) cancel();
+  });
+  form.addEventListener('input', (event) => {
+    const field = event.target as HTMLInputElement;
+    const key = field.name;
+    if (!editingTrack || (key !== 'title' && key !== 'artist' && key !== 'album')) return;
+    editingTrack[key] = field.value;
+    field.setCustomValidity(field.required && !field.value.trim() ? 'Заполните поле' : '');
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const draft = editingTrack;
+    if (!draft) return;
+    const patch = { title: draft.title.trim(), artist: draft.artist.trim(), album: draft.album.trim() };
+    try {
+      await storage.updateTrackMeta(draft.id, patch);
+      const track = tracks.find((t) => t.id === draft.id);
+      if (track) engine.syncTrackMetadata(Object.assign(track, patch));
+      if (editingTrack === draft) editingTrack = null;
+      render();
+    } catch {
+      showToast('Не удалось сохранить изменения', 'err');
+    }
+  });
+}
+
 function bindDomEvents(): void {
+  renderLyricsPanel();
   bindQueueEvents();
+  bindTrackEditor();
   document.querySelectorAll<HTMLElement>('.sheet').forEach((sheet) => bindSwipe(sheet, 'sheet'));
   const playlist = document.querySelector<HTMLElement>('.playlist-detail');
   if (playlist && selectedPlaylistId !== null) bindSwipe(playlist, 'playlist');
@@ -1347,10 +1523,24 @@ function bindDomEvents(): void {
     render();
   });
 
+  const importFiles = () => document.getElementById('import-files-input')?.click();
+  document.getElementById('btn-import')?.addEventListener('click', importFiles);
+  document.getElementById('set-import')?.addEventListener('click', importFiles);
   document.getElementById('import-files-input')?.addEventListener('change', (e) => {
     const input = e.target as HTMLInputElement;
     void handleImportFiles(input.files);
     input.value = '';
+  });
+
+  document.getElementById('lib-filter-toggle')?.addEventListener('click', () => {
+    if (libraryFilter) {
+      libraryFilter = '';
+      render();
+    }
+    filterOpen = !filterOpen;
+    document.getElementById('lib-filter-toggle')?.setAttribute('aria-expanded', String(filterOpen));
+    document.querySelector('.filter-panel')?.toggleAttribute('inert', !filterOpen);
+    if (filterOpen) document.getElementById('lib-filter')?.focus();
   });
 
   document.getElementById('lib-filter')?.addEventListener('input', (e) => {
@@ -1538,6 +1728,11 @@ function bindDomEvents(): void {
   document.getElementById('mini-next')?.addEventListener('click', () => void engine.next('mini-next'));
 
   // Now Playing sheet
+  document.getElementById('np-lyrics')?.addEventListener('click', () => {
+    if (!lyricsTrackId) return openLyrics();
+    lyricsTrackId = null;
+    render();
+  });
   document.getElementById('np-close')?.addEventListener('click', () => {
     showNowPlaying = false;
     render();
@@ -1656,6 +1851,7 @@ engine.subscribe((state) => {
   }
   const prev = playerState;
   playerState = state;
+  if (lyricsTrackId === state.currentTrack?.id) syncLyrics?.(state.currentTime);
 
   const onlyTimeChanged =
     prev.status === state.status &&

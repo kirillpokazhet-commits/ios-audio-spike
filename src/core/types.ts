@@ -11,6 +11,8 @@ export interface LocalTrack {
   durationSec: number;
   opfsPath: string;
   coverOpfsPath?: string;
+  lyricsPlain?: string;
+  lyricsSynced?: string;
   addedAt: number;
 }
 

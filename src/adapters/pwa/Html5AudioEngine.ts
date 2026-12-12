@@ -308,6 +308,17 @@ export class Html5AudioEngine implements IAudioEnginePort {
     return this.activeQueue.map((track) => ({ ...track }));
   }
 
+  syncTrackMetadata(track: LocalTrack): void {
+    // Оба порядка очереди используют одни и те же объекты, включая повторы.
+    const { title, artist, album } = track;
+    for (const entry of this.originalQueue) {
+      if (entry.id === track.id) Object.assign(entry, { title, artist, album });
+    }
+    const current = this.activeQueue[this.currentIndex];
+    if (current?.id === track.id) void this.updateMediaMetadata(current, this.currentIndex);
+    this.notify();
+  }
+
   removeFromQueue(index: number): void {
     if (!Number.isInteger(index) || index < 0 || index >= this.activeQueue.length || index === this.currentIndex) return;
     const [entry] = this.activeQueue.splice(index, 1);

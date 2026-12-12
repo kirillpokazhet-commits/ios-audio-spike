@@ -123,6 +123,20 @@ export class OpfsStorageAdapter implements IStoragePort {
     return list;
   }
 
+  async updateTrackMeta(trackId: string, patch: { title?: string; artist?: string; album?: string }): Promise<void> {
+    const changes: Partial<LocalTrack> = {};
+    if (patch.title !== undefined) changes.title = patch.title.trim();
+    if (patch.artist !== undefined) changes.artist = patch.artist.trim();
+    if (patch.album !== undefined) changes.album = patch.album.trim();
+    if (changes.title === '' || changes.artist === '') throw new Error('Укажите название и исполнителя');
+    if (!await this.db.tracks.update(trackId, changes)) throw new Error('Трек не найден');
+  }
+
+  async saveTrackLyrics(trackId: string, lyrics: Pick<LocalTrack, 'lyricsPlain' | 'lyricsSynced'>): Promise<void> {
+    const { lyricsPlain, lyricsSynced } = lyrics;
+    if (!await this.db.tracks.update(trackId, { lyricsPlain, lyricsSynced })) throw new Error('Трек не найден');
+  }
+
   async findTrackBySha256(sha256: string): Promise<LocalTrack | null> {
     if (!sha256) return null;
     const found = await this.db.tracks.where('sha256').equals(sha256).first();

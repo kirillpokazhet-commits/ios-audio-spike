@@ -7,6 +7,7 @@ export interface IAudioEnginePort {
   playNext(track: LocalTrack): void;
   addToQueueEnd(track: LocalTrack): void;
   getQueue(): LocalTrack[];
+  syncTrackMetadata(track: LocalTrack): void;
   removeFromQueue(index: number): void;
   setTransitionMode(mode: TransitionMode): void;
   setAudioSessionEnabled(enabled: boolean): void;
