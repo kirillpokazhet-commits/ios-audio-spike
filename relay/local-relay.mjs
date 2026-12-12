@@ -1,3 +1,4 @@
+import { collectionResponse, decodeHtmlEntities, parseImusicTracks } from './imusic.js';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -49,62 +50,6 @@ function setCors(res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range, X-Personal-Token');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type, Content-Range, Accept-Ranges');
-}
-
-function decodeHtmlEntities(str) {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#039;|&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&ndash;/g, '–')
-    .replace(/&mdash;/g, '—')
-    .replace(/&nbsp;/g, ' ')
-    .trim();
-}
-
-function parseImusicTracks(html, baseOrigin) {
-  const tracks = [];
-  const liRegex = /<li\s+class="track"([\s\S]*?)<\/li>/gi;
-  let match;
-
-  while ((match = liRegex.exec(html)) !== null) {
-    const block = match[0];
-    const idMatch = block.match(/data-id="([^"]+)"/i);
-    const mp3Match = block.match(/data-mp3="([^"]+)"/i);
-    const durMatch = block.match(/data-duration="(\d+)"/i);
-    const imgMatch = block.match(/<img[^>]+src="([^"]+)"/i);
-    const artistMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<b>([\s\S]*?)<\/b>/i);
-    const titleMatch = block.match(/<h2[^>]*class="playlist-name"[^>]*>[\s\S]*?<em>([\s\S]*?)<\/em>/i);
-
-    if (!idMatch || !mp3Match) continue;
-
-    const mp3Path = decodeHtmlEntities(mp3Match[1]);
-    const artist = artistMatch ? decodeHtmlEntities(artistMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Artist';
-    const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : 'Unknown Title';
-    const durationSec = durMatch ? Math.round(Number(durMatch[1]) / 1000) : 0;
-    const coverUrl = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
-
-    tracks.push({
-      id: `imusic:${idMatch[1]}`,
-      sourceId: 'imusic',
-      title,
-      artist,
-      album: '',
-      durationSec,
-      coverUrl,
-      downloadUrl: mp3Path.startsWith('http') ? mp3Path : `${baseOrigin}${mp3Path}`,
-    });
-  }
-
-  tracks.sort((a, b) => {
-    const aDirect = a.downloadUrl.includes('play_mp3.php') ? 0 : 1;
-    const bDirect = b.downloadUrl.includes('play_mp3.php') ? 0 : 1;
-    return aDirect - bDirect;
-  });
-
-  return tracks;
 }
 
 function parseMuzonovTracks(html) {
@@ -252,6 +197,13 @@ const server = http.createServer(async (req, res) => {
   if (reqUrl.pathname === '/api/auth/verify') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: true, authRequired: Boolean(expectedToken) }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/imusic/collections' || reqUrl.pathname === '/api/imusic/collection') {
+    const { status, body } = await collectionResponse(reqUrl, baseOrigin, UA);
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(body));
     return;
   }
 

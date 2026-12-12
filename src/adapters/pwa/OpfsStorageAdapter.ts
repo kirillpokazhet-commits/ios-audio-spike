@@ -384,6 +384,17 @@ export class OpfsStorageAdapter implements IStoragePort {
     return this.db.playlists.orderBy('createdAt').toArray();
   }
 
+  async saveCollectionPlaylist(slug: string, name: string, items: ExternalTrackCandidate[]): Promise<void> {
+    // A stable ID keeps repeated saves independent of user-created playlists with the same name.
+    const id = 'collection-' + slug;
+    await this.db.transaction('rw', this.db.tracks, this.db.playlists, async () => {
+      const playlist = await this.db.playlists.get(id) ?? { id, name, trackIds: [], createdAt: Date.now() };
+      const trackIds = new Set<string>(playlist.trackIds);
+      for (const item of items) trackIds.add((await this.saveRemoteTrack(item)).id);
+      await this.db.playlists.put({ ...playlist, trackIds: [...trackIds] });
+    });
+  }
+
   async createPlaylist(name: string): Promise<Playlist> {
     const clean = name.trim();
     const pl: Playlist = {
