@@ -3,7 +3,8 @@ import { isDownloaded, type LocalTrack, type Playlist } from '../types';
 import { remoteCandidate } from '../sources/remoteTrack';
 import { computeBlobSha256 } from '../hash';
 import { diagLog } from '../logger';
-import { buildZipStoreBlob, readZipEntries, type ZipWriteEntry } from './zipUtil';
+import { openBackupArchives, parseManifestJson } from './manifest';
+import { buildZipStoreBlob, MAX_MANIFEST, zipEntryBytes, type ZipWriteEntry } from './zipUtil';
 
 export type ShareOutcome = 'shared' | 'downloaded' | 'cancelled';
 
@@ -36,6 +37,7 @@ export interface RestoreSummary {
   skippedDuplicates: number;
   restoredPlaylists: number;
   failedFiles: number;
+  issues: string[];
 }
 
 function sanitizeFileName(name: string): string {
@@ -216,6 +218,8 @@ export async function exportPlaylistsJsonBackup(storage: IStoragePort): Promise<
   const [tracks, playlists] = await Promise.all([storage.listTracks(), storage.listPlaylists()]);
   const manifest = buildManifest(tracks, playlists);
   const jsonText = JSON.stringify(manifest, null, 2);
+  parseManifestJson(jsonText);
+  if (new Blob([jsonText]).size > MAX_MANIFEST) throw new Error('Манифест превышает 16 МиБ');
   const file = new File([jsonText], 'playlists-backup.json', {
     type: 'application/json',
     lastModified: Date.now(),
@@ -232,10 +236,11 @@ export async function exportPlaylistsJsonBackup(storage: IStoragePort): Promise<
  * Полный бэкап всей медиатеки (аудиофайлы + обложки + `playlists-backup.json`) в единый ZIP-архив
  * для сохранения в iCloud Drive / «Файлы» iOS.
  */
-export async function exportFullLibraryBackup(
+export async function prepareFullLibraryBackup(
   storage: IStoragePort,
-  onProgress?: (stage: string) => void
-): Promise<{ outcome: ShareOutcome; tracksCount: number; sizeBytes: number }> {
+  onProgress?: (stage: string) => void,
+  maxPartBytes = 1024 ** 3
+): Promise<File[]> {
   onProgress?.('Подготовка хэшей SHA-256...');
   await storage.ensureTrackHashes();
 
@@ -245,6 +250,7 @@ export async function exportFullLibraryBackup(
   }
 
   const zipEntries: ZipWriteEntry[] = [];
+  const missing: string[] = [];
   const archivePathMap = new Map<string, { audio?: string; cover?: string }>();
   const usedNames = new Set<string>();
 
@@ -267,13 +273,18 @@ export async function exportFullLibraryBackup(
 
     try {
       const audioFile = await storage.getTrackPlayableFile(t);
+      if (!t.sha256 || !audioFile.size || audioFile.size !== t.sizeBytes || await computeBlobSha256(audioFile) !== t.sha256) {
+        throw new Error('Не совпадает размер или SHA-256');
+      }
       zipEntries.push({ name: audioPath, data: audioFile, modifiedAt: t.addedAt });
     } catch (err) {
+      missing.push(t.title);
       diagLog.log('ERROR', `Бэкап: не удалось прочитать аудио "${t.title}": ${String(err)}`);
       continue;
     }
 
     const coverBlob = await storage.getTrackCoverBlob(t);
+    if (t.coverOpfsPath && !coverBlob?.size) missing.push('Обложка — ' + t.title);
     if (coverBlob && coverBlob.size > 0) {
       coverPath = `covers/${t.id}.jpg`;
       zipEntries.push({ name: coverPath, data: coverBlob, modifiedAt: t.addedAt });
@@ -282,50 +293,44 @@ export async function exportFullLibraryBackup(
     archivePathMap.set(t.id, { audio: audioPath, cover: coverPath });
   }
 
-  const manifest = buildManifest(tracks, playlists, archivePathMap);
-  const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest, null, 2));
-  zipEntries.unshift({
-    name: 'playlists-backup.json',
-    data: manifestBytes,
-    modifiedAt: Date.now(),
+  if (missing.length) throw new Error('Бэкап остановлен. Недоступны или повреждены: ' + missing.join(', '));
+  const encoder = new TextEncoder();
+  const json = JSON.stringify(buildManifest(tracks, playlists, archivePathMap));
+  parseManifestJson(json);
+  const manifest = { name: 'playlists-backup.json', data: encoder.encode(json) };
+  if (manifest.data.length > MAX_MANIFEST) throw new Error('Манифест превышает 16 МиБ');
+  const setId = crypto.randomUUID();
+  const partInfo = (index: number, total: number) => ({
+    name: 'gem-part.json', data: encoder.encode(JSON.stringify({ setId, index, total })),
   });
-
-  onProgress?.('Упаковка ZIP-архива...');
-  const zipBlob = await buildZipStoreBlob(zipEntries, (done, total) => {
-    onProgress?.(`Упаковка ZIP ${done}/${total}...`);
-  });
-
-  const dateTag = new Date().toISOString().slice(0, 10);
-  const zipFile = new File([zipBlob], `gem-music-backup-${dateTag}.zip`, {
-    type: 'application/zip',
-    lastModified: Date.now(),
-  });
-
-  onProgress?.('Открытие «Файлы» iOS...');
-  const outcome = await shareOrDownloadFile(zipFile, zipFile.name);
-  if (outcome !== 'cancelled') {
-    diagLog.log(
-      'BACKUP',
-      `Полный бэкап "${zipFile.name}" (${tracks.length} треков, ${(zipFile.size / 1048576).toFixed(1)} MB, ${outcome})`
-    );
+  const overhead = 22 + zipEntryBytes(manifest) + zipEntryBytes(partInfo(999999, 999999));
+  const parts: ZipWriteEntry[][] = [[]];
+  let used = overhead;
+  for (const entry of zipEntries) {
+    const bytes = zipEntryBytes(entry);
+    if (bytes + overhead > maxPartBytes) throw new Error('Файл не помещается в часть бэкапа: ' + entry.name);
+    if (used + bytes > maxPartBytes || parts.at(-1)!.length >= 65000) {
+      parts.push([]);
+      used = overhead;
+    }
+    parts.at(-1)!.push(entry);
+    used += bytes;
   }
-  return { outcome, tracksCount: tracks.length, sizeBytes: zipFile.size };
+  const result: File[] = [];
+  const date = new Date().toISOString().slice(0, 10);
+  for (const [i, part] of parts.entries()) {
+    const batch = [manifest, ...part];
+    if (parts.length > 1) batch.unshift(partInfo(i + 1, parts.length));
+    const blob = await buildZipStoreBlob(batch, (done, count) =>
+      onProgress?.(`Часть ${i + 1}/${parts.length} · упаковка ${done}/${count}`));
+    const suffix = parts.length > 1 ? '-' + setId.slice(0, 8) + '-' + (i + 1) + '-of-' + parts.length : '';
+    result.push(new File([blob], 'gem-music-backup-' + date + suffix + '.zip', { type: 'application/zip' }));
+  }
+  return result;
 }
 
 function isAudioFileName(name: string): boolean {
   return /\.(mp3|m4a|mp4|wav|flac|aac|ogg|webm)$/i.test(name);
-}
-
-function parseManifestJson(rawText: string): PlaylistsBackupManifest | null {
-  try {
-    const parsed = JSON.parse(rawText) as Partial<PlaylistsBackupManifest>;
-    if (parsed && Array.isArray(parsed.playlists) && Array.isArray(parsed.tracks)) {
-      return parsed as PlaylistsBackupManifest;
-    }
-  } catch {
-    // ignore invalid json
-  }
-  return null;
 }
 
 async function mergeManifestPlaylists(
@@ -340,16 +345,17 @@ async function mergeManifestPlaylists(
 
   const trackBySha = new Map<string, LocalTrack>();
   const trackById = new Map<string, LocalTrack>();
-  const trackByFileName = new Map<string, LocalTrack>();
+  const trackByFileName = new Map<string, LocalTrack | null>();
   for (const t of currentTracks) {
     trackById.set(t.id, t);
     if (t.sha256) trackBySha.set(t.sha256, t);
-    trackByFileName.set(t.fileName.toLowerCase(), t);
+    const name = t.fileName.toLowerCase();
+    trackByFileName.set(name, trackByFileName.has(name) ? null : t);
   }
 
   const manifestTrackById = new Map(manifest.tracks.map((t) => [t.id, t]));
   const existingById = new Map(currentPlaylists.map((p) => [p.id, p]));
-  const existingByName = new Map(currentPlaylists.map((p) => [p.name.trim().toLowerCase(), p]));
+
 
   let restoredCount = 0;
 
@@ -379,20 +385,12 @@ async function mergeManifestPlaylists(
         pushIfValid(trackBySha.get(mTrack.sha256)!.id);
         continue;
       }
-      if (mTrack?.fileName && trackByFileName.has(mTrack.fileName.toLowerCase())) {
-        pushIfValid(trackByFileName.get(mTrack.fileName.toLowerCase())!.id);
+      if (mTrack?.fileName && !mTrack.sha256) {
+        pushIfValid(trackByFileName.get(mTrack.fileName.toLowerCase())?.id);
       }
     }
 
-    // Дополнительный проход по trackSha256s на случай если trackIds были неполными
-    for (const sha of bpl.trackSha256s || []) {
-      const match = trackBySha.get(sha);
-      if (match) pushIfValid(match.id);
-    }
-
-    const existing =
-      existingById.get(bpl.id) ||
-      (!bpl.isSystem ? existingByName.get(bpl.name.trim().toLowerCase()) : undefined);
+    const existing = existingById.get(bpl.id);
 
     if (existing) {
       const mergedIds = [...existing.trackIds];
@@ -438,6 +436,7 @@ export async function restoreFromBackupFiles(
     skippedDuplicates: 0,
     restoredPlaylists: 0,
     failedFiles: 0,
+    issues: [],
   };
 
   if (files.length === 0) return summary;
@@ -449,147 +448,124 @@ export async function restoreFromBackupFiles(
   const idMap = new Map<string, string>();
   const looseAudioFiles: File[] = [];
 
+  // Проверяем весь комплект до первой записи в библиотеку.
+  const archives = await openBackupArchives(files.filter((file) => /\.zip$/i.test(file.name)));
   for (const file of files) {
-    const lower = file.name.toLowerCase();
+    if (/\.json$/i.test(file.name)) {
+      if (file.size > MAX_MANIFEST) throw new Error('Слишком большой JSON');
+      manifests.push(parseManifestJson(await file.text()));
+    } else if (isAudioFileName(file.name) || file.type.startsWith('audio/')) {
+      looseAudioFiles.push(file);
+    }
+  }
+  for (const { entries, manifest: zipManifest, prefix } of archives) {
+    const entryByPath = new Map(entries.map((e) => [e.name, e]));
+    if (zipManifest) {
+      manifests.push(zipManifest);
+      for (let i = 0; i < zipManifest.tracks.length; i++) {
+        const meta = zipManifest.tracks[i];
+        onProgress?.(`Восстановление ${i + 1}/${zipManifest.tracks.length}: ${meta.title}`);
 
-    if (lower.endsWith('.zip')) {
-      onProgress?.(`Чтение архива ${file.name}...`);
-      try {
-        const entries = await readZipEntries(file);
-        const entryByPath = new Map(entries.map((e) => [e.name, e]));
+        const audioPath = meta.archiveAudioPath
+          ? entryByPath.has(meta.archiveAudioPath)
+            ? meta.archiveAudioPath
+            : entryByPath.has(`${prefix}${meta.archiveAudioPath}`)
+              ? `${prefix}${meta.archiveAudioPath}`
+              : undefined
+          : undefined;
 
-        // Ищем playlists-backup.json (в корне или во вложенной папке)
-        const manifestEntry = entries.find(
-          (e) => e.name === 'playlists-backup.json' || e.name.endsWith('/playlists-backup.json')
-        );
-        let zipManifest: PlaylistsBackupManifest | null = null;
-        if (manifestEntry) {
-          zipManifest = parseManifestJson(await manifestEntry.getText());
-          if (zipManifest) manifests.push(zipManifest);
+        if (meta.isDownloaded === false) continue;
+        if (!audioPath) {
+          summary.failedFiles++;
+          summary.issues.push(meta.title + ' — нет файла в ZIP');
+          continue;
         }
 
-        const handledAudioPaths = new Set<string>();
-
-        if (zipManifest) {
-          const prefix = manifestEntry && manifestEntry.name.includes('/')
-            ? manifestEntry.name.slice(0, manifestEntry.name.lastIndexOf('/') + 1)
-            : '';
-
-          for (let i = 0; i < zipManifest.tracks.length; i++) {
-            const meta = zipManifest.tracks[i];
-            onProgress?.(`Восстановление ${i + 1}/${zipManifest.tracks.length}: ${meta.title}`);
-
-            const audioPath = meta.archiveAudioPath
-              ? entryByPath.has(meta.archiveAudioPath)
-                ? meta.archiveAudioPath
-                : entryByPath.has(`${prefix}${meta.archiveAudioPath}`)
-                  ? `${prefix}${meta.archiveAudioPath}`
-                  : undefined
-              : undefined;
-
-            if (!audioPath) continue;
-            handledAudioPaths.add(audioPath);
-
-            try {
-              const audioEntry = entryByPath.get(audioPath)!;
-              const audioBlob = await audioEntry.getBlob(meta.mimeType || guessMimeFromName(meta.fileName));
-              const sha256 = (await computeBlobSha256(audioBlob)) || meta.sha256;
-
-              if (sha256) {
-                const existing = await storage.findTrackBySha256(sha256);
-                if (existing) {
-                  idMap.set(meta.id, existing.id);
-                  summary.skippedDuplicates++;
-                  continue;
-                }
-              }
-
-              let coverBlob: Blob | null = null;
-              if (meta.archiveCoverPath) {
-                const cEntry =
-                  entryByPath.get(meta.archiveCoverPath) ||
-                  entryByPath.get(`${prefix}${meta.archiveCoverPath}`);
-                if (cEntry) {
-                  coverBlob = await cEntry.getBlob('image/jpeg');
-                }
-              }
-
-              const newId = crypto.randomUUID ? crypto.randomUUID() : `rst-${Date.now()}-${Math.random()}`;
-              const saved = await storage.saveAudioFile(
-                audioBlob,
-                {
-                  id: newId,
-                  ...portableMetadata(meta),
-                  sha256,
-                  title: meta.title,
-                  artist: meta.artist,
-                  album: meta.album,
-                  fileName: meta.fileName,
-                  mimeType: meta.mimeType || guessMimeFromName(meta.fileName),
-                  durationSec: meta.durationSec,
-                },
-                coverBlob
-              );
-              idMap.set(meta.id, saved.id);
-              summary.restoredTracks++;
-            } catch (err) {
-              summary.failedFiles++;
-              diagLog.log('ERROR', `Ошибка восстановления "${meta.title}": ${String(err)}`);
-            }
+        try {
+          const audioEntry = entryByPath.get(audioPath)!;
+          const audioBlob = await audioEntry.getBlob(meta.mimeType || guessMimeFromName(meta.fileName));
+          const sha256 = await computeBlobSha256(audioBlob);
+          if (!sha256 || !audioBlob.size || meta.sizeBytes !== audioBlob.size || (meta.sha256 && sha256 !== meta.sha256)) {
+            throw new Error('Размер или SHA-256 не совпадает с манифестом');
           }
-        }
 
-        // Импортируем оставшиеся аудиофайлы в ZIP, если они не были упомянуты в манифесте
-        const extraAudio = entries.filter((e) => !handledAudioPaths.has(e.name) && isAudioFileName(e.name));
-        for (let i = 0; i < extraAudio.length; i++) {
-          const entry = extraAudio[i];
-          const baseName = entry.name.split('/').pop() || entry.name;
-          onProgress?.(`Импорт из ZIP ${i + 1}/${extraAudio.length}: ${baseName}`);
-          try {
-            const mime = guessMimeFromName(baseName);
-            const blob = await entry.getBlob(mime);
-            const sha256 = await computeBlobSha256(blob);
-            if (sha256 && (await storage.findTrackBySha256(sha256))) {
+          if (sha256) {
+            const existing = await storage.findTrackBySha256(sha256);
+            if (existing) {
+              idMap.set(meta.id, existing.id);
               summary.skippedDuplicates++;
               continue;
             }
-            const { artist, title } = parseArtistTitle(baseName);
-            await storage.saveAudioFile(blob, {
-              id: crypto.randomUUID ? crypto.randomUUID() : `zip-${Date.now()}-${Math.random()}`,
-              sha256,
-              title,
-              artist,
-              album: 'Бэкап',
-              fileName: baseName,
-              mimeType: mime,
-              durationSec: 0,
-            });
-            summary.restoredTracks++;
-          } catch (err) {
-            summary.failedFiles++;
-            diagLog.log('ERROR', `Ошибка чтения "${baseName}" из ZIP: ${String(err)}`);
           }
+
+          let coverBlob: Blob | null = null;
+          if (meta.archiveCoverPath) {
+            const cEntry =
+              entryByPath.get(meta.archiveCoverPath) ||
+              entryByPath.get(`${prefix}${meta.archiveCoverPath}`);
+            if (!cEntry) throw new Error('Нет обложки из манифеста');
+            coverBlob = await cEntry.getBlob('image/jpeg');
+          }
+
+          const newId = crypto.randomUUID ? crypto.randomUUID() : `rst-${Date.now()}-${Math.random()}`;
+          const saved = await storage.saveAudioFile(
+            audioBlob,
+            {
+              id: newId,
+              ...portableMetadata(meta),
+              sha256,
+              title: meta.title,
+              artist: meta.artist,
+              album: meta.album,
+              fileName: meta.fileName,
+              mimeType: meta.mimeType || guessMimeFromName(meta.fileName),
+              durationSec: meta.durationSec,
+            },
+            coverBlob
+          );
+          idMap.set(meta.id, saved.id);
+          summary.restoredTracks++;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'QuotaExceededError') throw err;
+          summary.failedFiles++;
+          summary.issues.push(meta.title + ' — ' + String(err));
+          diagLog.log('ERROR', `Ошибка восстановления "${meta.title}": ${String(err)}`);
         }
+      }
+    }
+
+    // Архив с манифестом восстанавливаем только по описи.
+    const extraAudio = zipManifest ? [] : entries.filter((e) => isAudioFileName(e.name));
+    for (let i = 0; i < extraAudio.length; i++) {
+      const entry = extraAudio[i];
+      const baseName = entry.name.split('/').pop() || entry.name;
+      onProgress?.(`Импорт из ZIP ${i + 1}/${extraAudio.length}: ${baseName}`);
+      try {
+        const mime = guessMimeFromName(baseName);
+        const blob = await entry.getBlob(mime);
+        const sha256 = await computeBlobSha256(blob);
+        if (sha256 && (await storage.findTrackBySha256(sha256))) {
+          summary.skippedDuplicates++;
+          continue;
+        }
+        const { artist, title } = parseArtistTitle(baseName);
+        await storage.saveAudioFile(blob, {
+          id: crypto.randomUUID ? crypto.randomUUID() : `zip-${Date.now()}-${Math.random()}`,
+          sha256,
+          title,
+          artist,
+          album: 'Бэкап',
+          fileName: baseName,
+          mimeType: mime,
+          durationSec: 0,
+        });
+        summary.restoredTracks++;
       } catch (err) {
+        if (err instanceof Error && err.name === 'QuotaExceededError') throw err;
         summary.failedFiles++;
-        diagLog.log('ERROR', `Не удалось открыть ZIP "${file.name}": ${String(err)}`);
+        summary.issues.push(baseName + ' — ' + String(err));
+        diagLog.log('ERROR', `Ошибка чтения "${baseName}" из ZIP: ${String(err)}`);
       }
-      continue;
-    }
-
-    if (lower.endsWith('.json')) {
-      onProgress?.(`Чтение ${file.name}...`);
-      const parsed = parseManifestJson(await file.text());
-      if (parsed) {
-        manifests.push(parsed);
-      } else {
-        summary.failedFiles++;
-      }
-      continue;
-    }
-
-    if (isAudioFileName(file.name) || file.type.startsWith('audio/')) {
-      looseAudioFiles.push(file);
     }
   }
 
@@ -610,6 +586,7 @@ export async function restoreFromBackupFiles(
       const sha256 = await computeBlobSha256(file);
       const matchedMeta =
         (sha256 ? manifestBySha.get(sha256) : undefined) || manifestByName.get(file.name.toLowerCase());
+      if (matchedMeta?.sha256 && matchedMeta.sha256 !== sha256) throw new Error('Не совпадает SHA-256');
 
       if (sha256) {
         const existing = await storage.findTrackBySha256(sha256);
@@ -635,7 +612,9 @@ export async function restoreFromBackupFiles(
       if (matchedMeta) idMap.set(matchedMeta.id, saved.id);
       summary.restoredTracks++;
     } catch (err) {
+      if (err instanceof Error && err.name === 'QuotaExceededError') throw err;
       summary.failedFiles++;
+      summary.issues.push(file.name + ' — ' + String(err));
       diagLog.log('ERROR', `Ошибка импорта "${file.name}": ${String(err)}`);
     }
   }
@@ -662,7 +641,9 @@ export async function restoreFromBackupFiles(
           if (meta.lyricsPlain || meta.lyricsSynced) await storage.saveTrackLyrics(saved.id, meta);
         }
       } catch (err) {
+        if (err instanceof Error && err.name === 'QuotaExceededError') throw err;
         summary.failedFiles++;
+        summary.issues.push(meta.title + ' — ' + String(err));
         diagLog.log('ERROR', `Ошибка восстановления "${meta.title}": ${String(err)}`);
       }
     }

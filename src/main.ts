@@ -21,7 +21,8 @@ import { checkAuthRequired, clearRememberedAuth, isAuthRemembered, rememberAuth,
 import { cleanTag, readAudioTags } from './core/import/tagReader';
 import { archiveFileName, openAlbumArchive } from './core/import/albumArchive';
 import {
-  exportFullLibraryBackup,
+  prepareFullLibraryBackup,
+  shareOrDownloadFile,
   exportPlaylistsJsonBackup,
   exportTrackToFiles,
   restoreFromBackupFiles,
@@ -110,6 +111,9 @@ const lyricsMessages = new Map<string, string>();
 let showSettings = false;
 let backupBusy = false;
 let updatingApp = false;
+let backupParts: File[] = [];
+const sharedParts = new Set<File>();
+let backupIssues: string[] = [];
 let integrityReport: string[] | null = null;
 let backupStatus: string | null = null;
 let toastState: { text: string; kind: 'ok' | 'info' | 'err' } | null = null;
@@ -423,6 +427,7 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
         }
       } catch (error) {
         if (error instanceof Error && error.name === 'QuotaExceededError') throw error;
+        if (fileList.length === 1) throw error;
         totals.failed++;
         diagLog.log('ERROR', 'Импорт "' + file.name + '": ' + String(error));
       }
@@ -517,18 +522,17 @@ async function handleFullBackup(): Promise<void> {
   backupStatus = 'Подготовка бэкапа...';
   render();
   try {
-    const res = await exportFullLibraryBackup(storage, (stage) => {
+    backupIssues = [];
+    sharedParts.clear();
+    backupParts = await prepareFullLibraryBackup(storage, (stage) => {
       backupStatus = stage;
       const el = document.getElementById('backup-status-text');
       if (el) el.textContent = stage;
     });
-    if (res.outcome === 'cancelled') {
-      showToast('Сохранение бэкапа отменено', 'info');
-    } else {
-      showToast(`Бэкап готов: ${res.tracksCount} треков (${formatBytes(res.sizeBytes)})`, 'ok', 4500);
-    }
+    showToast('Архив подготовлен. Сохраните все части в «Файлы».', 'ok');
   } catch (err) {
     const msg = storageError(err);
+    backupIssues = [msg];
     diagLog.log('ERROR', `Полный бэкап ошибка: ${msg}`);
     showToast(`Ошибка бэкапа: ${msg}`, 'err', 4500);
   } finally {
@@ -565,12 +569,14 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
   backupStatus = 'Чтение файлов бэкапа...';
   render();
   try {
+    backupIssues = [];
     const summary = await restoreFromBackupFiles(Array.from(fileList), storage, (stage) => {
       backupStatus = stage;
       const el = document.getElementById('backup-status-text');
       if (el) el.textContent = stage;
     });
     await refreshLibrary(true);
+    backupIssues = summary.issues;
     const parts: string[] = [];
     if (summary.restoredTracks > 0) parts.push(`треков +${summary.restoredTracks}`);
     if (summary.restoredPlaylists > 0) parts.push(`плейлистов: ${summary.restoredPlaylists}`);
@@ -583,6 +589,8 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
     );
   } catch (err) {
     const msg = storageError(err);
+    backupIssues = [msg];
+    await refreshLibrary().catch(() => {});
     diagLog.log('ERROR', `Восстановление ошибка: ${msg}`);
     showToast(`Ошибка восстановления: ${msg}`, 'err', 4500);
   } finally {
@@ -988,7 +996,7 @@ function renderPlaylistsTab(): string {
         ${playlists
           .map(
             (pl) => `
-            <div class="pl-card" data-select-pl="${pl.id}">
+            <div class="pl-card" data-select-pl="${esc(pl.id)}">
               <span class="pl-art ${pl.isSystem ? 'favorites' : ''}">${icon(pl.isSystem ? 'heart' : 'folder')}</span>
               <div>
                 <div class="track-title">${esc(pl.name)}</div>
@@ -1686,7 +1694,7 @@ function renderPlaylistPickerModal(): string {
             .map((pl) => {
               const checked = pl.trackIds.includes(track.id);
               return `
-                <div class="check-item ${checked ? 'checked' : ''}" data-toggle-pl="${pl.id}">
+                <div class="check-item ${checked ? 'checked' : ''}" data-toggle-pl="${esc(pl.id)}">
                   <span>${icon(pl.isSystem ? 'heart' : 'folder')} ${esc(pl.name)} (${pl.trackIds.length})</span>
                   <strong>${icon(checked ? 'check' : 'plus')} ${checked ? 'В плейлисте' : 'Добавить'}</strong>
                 </div>
@@ -1771,13 +1779,20 @@ function renderSettingsModal(): string {
           <div style="font-size:12px;color:var(--muted);line-height:1.4">
             ZIP содержит скачанные аудиофайлы и обложки. Плейлисты и данные всех треков, включая онлайн-треки, сохраняются в <code>playlists-backup.json</code>.
           </div>
+          ${backupIssues.length ? `<div class="banner err" role="alert">${esc(backupIssues.join(' · '))}</div>` : ''}
+          ${backupParts.length ? `
+            <strong>Бэкап подготовлен. Сохраните ${backupParts.length === 1 ? 'архив' : 'все части'} в «Файлы».</strong>
+            ${backupParts.map((file, index) => `<button data-backup-part="${index}" ${busy ? 'disabled' : ''}>
+              ${icon(sharedParts.has(file) ? 'check' : 'share')} Сохранить ${index + 1}/${backupParts.length} · ${formatBytes(file.size)}
+            </button>`).join('')}
+            <button id="backup-dismiss" ${busy ? 'disabled' : ''}>Завершить экспорт</button>` : ''}
           ${backupStatus ? `<div id="backup-status-text" class="banner">${esc(backupStatus)}</div>` : ''}
           <div class="action-bar">
-            <button id="btn-backup-full" class="primary" ${busy || tracks.length === 0 ? 'disabled' : ''}>${icon('archive')} Полный бэкап (.zip)</button>
+            <button id="btn-backup-full" class="primary" ${busy || backupParts.length || tracks.length === 0 ? 'disabled' : ''}>${icon('archive')} Полный бэкап (.zip)</button>
             <button id="btn-backup-json" ${busy ? 'disabled' : ''}>${icon('document')} playlists-backup.json</button>
           </div>
           <label class="file-btn ${busy ? 'disabled' : ''}" for="restore-backup-input" style="width:100%">
-            ${icon('download')} Восстановить из .zip / playlists-backup.json
+            ${icon('download')} Восстановить из ZIP или JSON. Для набора выберите все части вместе
           </label>
           <input id="restore-backup-input" type="file" multiple ${busy ? 'disabled' : ''} accept=".zip,.json,application/zip,application/json,audio/*,.mp3,.m4a,.wav,.flac,.aac" />
         </div>
@@ -1818,6 +1833,7 @@ function render(): void {
   // Анимируем только новые панели и сообщения.
   const openOverlays = new Set(Array.from(root.querySelectorAll('.overlay'), (el) => el.id));
   const previousToast = root.querySelector('.toast')?.textContent;
+  const settingsScroll = root.querySelector('#set-overlay .sheet')?.scrollTop ?? 0;
   const queueScroll = root.querySelector('#queue-overlay .sheet')?.scrollTop ?? 0;
 
   root.innerHTML = `
@@ -1864,6 +1880,8 @@ function render(): void {
   if (toast && toast.textContent !== previousToast) toast.classList.add('opening');
   const queueSheet = root.querySelector('#queue-overlay .sheet');
   if (queueSheet) queueSheet.scrollTop = queueScroll;
+  const settingsSheet = root.querySelector('#set-overlay .sheet');
+  if (settingsSheet) settingsSheet.scrollTop = settingsScroll;
   const playingSheet = root.querySelector<HTMLElement>('#np-overlay .sheet');
   if (playingSheet) applyNowPlayingBackground(playingSheet);
 
@@ -2515,6 +2533,32 @@ function bindDomEvents(): void {
   document.getElementById('set-mode')?.addEventListener('click', () => {
     engine.setTransitionMode(playerState.transitionMode === 'pre-end' ? 'ended' : 'pre-end');
   });
+  document.querySelectorAll<HTMLButtonElement>('[data-backup-part]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const file = backupParts[Number(button.dataset.backupPart)];
+      if (!file || backupBusy) return;
+      backupBusy = true;
+      try {
+        const outcome = await shareOrDownloadFile(file);
+        if (outcome !== 'cancelled') {
+          sharedParts.add(file);
+          showToast('Проверьте наличие архива в «Файлах»');
+        }
+      } catch (err) {
+        showToast(storageError(err), 'err');
+      } finally {
+        backupBusy = false;
+        render();
+      }
+    });
+  });
+  document.getElementById('backup-dismiss')?.addEventListener('click', () => {
+    if (backupBusy || (backupParts.some((file) => !sharedParts.has(file)) &&
+        !confirm('Не все части переданы. Завершить экспорт?'))) return;
+    backupParts = [];
+    sharedParts.clear();
+    render();
+  });
   document.getElementById('btn-backup-full')?.addEventListener('click', () => {
     void handleFullBackup();
   });
@@ -2633,6 +2677,9 @@ function enterLibrary(token?: string): void {
 
 function lockApp(): void {
   authPhase = 'locked';
+  backupParts = [];
+  sharedParts.clear();
+  backupIssues = [];
   showSettings = false;
   showNowPlaying = false;
   showQueue = false;
