@@ -13,6 +13,7 @@ import type { ISourceProvider, SourceConfig } from './core/sources/ISourceProvid
 import { downloadCandidateToLibrary } from './core/sources/downloadService';
 import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsService';
 import { computeBlobSha256 } from './core/hash';
+import { checkAuthRequired, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
 import { cleanTag, readAudioTags } from './core/import/tagReader';
 import { archiveFileName, openAlbumArchive } from './core/import/albumArchive';
 import {
@@ -30,15 +31,11 @@ import type {
   StorageQuotaInfo,
 } from './core/types';
 
-registerSW({
-  immediate: true,
-  onOfflineReady() {
-    diagLog.log('SYSTEM', 'PWA готова к офлайн-работе');
-  },
-});
-
 const CONFIG_KEY = 'gem_music_source_config_v1';
 const DEFAULT_RELAY_URL = 'https://personal-music-relay.peppered-meerkat.workers.dev';
+const rememberedAuth = isAuthRemembered();
+let authPhase: 'checking' | 'locked' | 'open' = rememberedAuth ? 'open' : 'checking';
+let libraryStarted = false;
 
 const storage = new OpfsStorageAdapter();
 const engine = new Html5AudioEngine(storage);
@@ -185,6 +182,7 @@ async function handleTogglePreview(candidate: ExternalTrackCandidate): Promise<v
   }
 }
 
+// Берём адрес Worker из локальной конфигурации, чтобы ссылка не могла перенаправить пароль.
 function loadConfig(): SourceConfig {
   let cfg: SourceConfig = { relayUrl: DEFAULT_RELAY_URL, relayToken: '', imusicOrigin: 'https://two.imusic.fm' };
   try {
@@ -204,28 +202,15 @@ function loadConfig(): SourceConfig {
     // ignore
   }
 
-  // Автоматический захват ?relay=https://...&token=... из ссылки
-  const params = new URLSearchParams(window.location.search);
-  const relayFromUrl = params.get('relay');
-  const tokenFromUrl = params.get('token');
-  let changed = false;
-  if (relayFromUrl) {
-    cfg.relayUrl = relayFromUrl.trim().replace(/\/+$/, '');
-    changed = true;
-  }
-  if (tokenFromUrl !== null) {
-    cfg.relayToken = tokenFromUrl.trim();
-    changed = true;
-  }
-  if (changed) saveConfig(cfg);
   return cfg;
 }
 
-function saveConfig(cfg: SourceConfig): void {
+function saveConfig(cfg: SourceConfig): boolean {
   try {
     localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
 
@@ -575,6 +560,7 @@ function getPlaylistTracks(pl: Playlist): LocalTrack[] {
 }
 
 const icons = {
+  lock: '<rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
   lyrics: '<path d="M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H9l-5 3v-3a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3Z"/><path d="M7 8h10M7 13h7"/>',
   filter: '<path d="M3 6h18M6 12h12m-9 6h6"/>',
   more: '<g fill="currentColor" stroke="none"><circle cx="4" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="20" cy="12" r="1.9"/></g>',
@@ -1257,6 +1243,7 @@ function renderSettingsModal(): string {
           ${updatingApp ? icon('loading') + ' Проверка обновлений…' : icon('refresh') + ' Обновить приложение'}
         </button>
         <button id="set-import" ${busy ? 'disabled' : ''}>${icon('plus')} Импортировать файлы</button>
+        <button id="btn-lock-app" class="danger" ${busy ? 'disabled' : ''}>${icon('lock')} Заблокировать / Выйти</button>
 
         <div class="card" style="display:flex;flex-direction:column;gap:10px">
           <label style="font-size:13px;color:var(--muted)">URL прокси-адаптера (Relay):</label>
@@ -1299,6 +1286,7 @@ function renderSettingsModal(): string {
 }
 
 function render(): void {
+  if (authPhase !== 'open') return;
   const root = document.getElementById('app');
   if (!root) return;
   if (!showNowPlaying || lyricsTrackId !== playerState.currentTrack?.id) lyricsTrackId = null;
@@ -1906,6 +1894,7 @@ function bindDomEvents(): void {
 
   // Settings modal
   document.getElementById('btn-update-app')?.addEventListener('click', () => void updateApp());
+  document.getElementById('btn-lock-app')?.addEventListener('click', lockApp);
   document.getElementById('set-close')?.addEventListener('click', () => {
     showSettings = false;
     render();
@@ -1959,6 +1948,11 @@ function updateProgressDomOnly(state: PlayerStateSnapshot): void {
 }
 
 engine.subscribe((state) => {
+  if (authPhase !== 'open') {
+    playerState = state;
+    if (state.status === 'playing') engine.stop();
+    return;
+  }
   if (state.status === 'playing' && previewCandidateId) {
     stopPreview();
   }
@@ -2008,4 +2002,140 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap();
+function enterLibrary(token?: string): void {
+  let saved = true;
+  if (token !== undefined) {
+    sourceConfig.relayToken = token;
+    saved = saveConfig(sourceConfig);
+    if (saved) {
+      try {
+        rememberAuth();
+      } catch {
+        saved = false;
+      }
+    }
+  }
+  authPhase = 'open';
+  activeTab = 'library';
+  render();
+  if (!libraryStarted) {
+    libraryStarted = true;
+    void bootstrap();
+  }
+  if (!saved) showToast('Вход действует до перезагрузки страницы. Браузер запретил сохранение.', 'info');
+}
+
+function lockApp(): void {
+  authPhase = 'locked';
+  showSettings = false;
+  showNowPlaying = false;
+  showQueue = false;
+  trackMenuId = null;
+  editingTrack = null;
+  playlistModalTrackId = null;
+  selectedArtist = null;
+  selectedPlaylistId = null;
+  lyricsTrackId = null;
+  syncLyrics = null;
+  stopPreview();
+  engine.stop();
+  try {
+    clearRememberedAuth();
+  } catch {
+    // Продолжаем блокировку текущей страницы.
+  }
+  sourceConfig.relayToken = '';
+  saveConfig(sourceConfig);
+  renderLock();
+}
+
+function renderLock(message = ''): void {
+  const root = document.getElementById('app');
+  if (!root) return;
+  const checking = authPhase === 'checking';
+  root.innerHTML = `
+    <main class="auth-screen">
+      <section class="auth-card" aria-labelledby="auth-title">
+        <img class="auth-app-icon" src="./apple-touch-icon.png" width="84" height="84" alt="" />
+        <h1 id="auth-title">Моя музыка</h1>
+        ${checking ? `<p class="auth-status" role="status">${icon('loading')} Проверка доступа…</p>` : `
+          <form id="auth-form" method="post">
+            <label for="auth-password">Пароль</label>
+            <input id="auth-password" class="text-input" name="password" type="password"
+              autocomplete="current-password" autocapitalize="off" spellcheck="false"
+              placeholder="Введите пароль" aria-describedby="auth-error" required />
+            <button id="auth-submit" type="submit" class="primary">Войти</button>
+            <p id="auth-error" role="alert">${esc(message)}</p>
+          </form>`}
+      </section>
+    </main>`;
+
+  const form = root.querySelector<HTMLFormElement>('#auth-form');
+  const input = root.querySelector<HTMLInputElement>('#auth-password');
+  const submit = root.querySelector<HTMLButtonElement>('#auth-submit');
+  const error = root.querySelector('#auth-error');
+  if (!form || !input || !submit || !error) return;
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const token = input.value.trim();
+    if (submit.disabled || !token) return;
+    submit.disabled = true;
+    input.readOnly = true;
+    submit.textContent = 'Проверяем…';
+    error.textContent = '';
+    input.removeAttribute('aria-invalid');
+    try {
+      const verified = await verifyPasscode(sourceConfig.relayUrl || DEFAULT_RELAY_URL, token);
+      if (verified !== 'invalid') {
+        enterLibrary(verified === 'accepted' ? token : undefined);
+        return;
+      }
+      input.value = '';
+      input.setAttribute('aria-invalid', 'true');
+      error.textContent = 'Неверный пароль. Попробуйте ещё раз.';
+    } catch {
+      error.textContent = 'Не удалось проверить пароль. Проверьте подключение и повторите попытку.';
+    } finally {
+      submit.disabled = false;
+      input.readOnly = false;
+      submit.textContent = 'Войти';
+    }
+  });
+}
+
+async function startApp(): Promise<void> {
+  const urlToken = takeUrlToken();
+  if (rememberedAuth) {
+    enterLibrary();
+    return;
+  }
+  registerSW({
+    immediate: true,
+    onOfflineReady() {
+      diagLog.log('SYSTEM', 'PWA готова к офлайн-работе');
+    },
+  });
+  renderLock();
+  const relay = sourceConfig.relayUrl || DEFAULT_RELAY_URL;
+  let message = '';
+  try {
+    if (!await checkAuthRequired(relay)) {
+      enterLibrary();
+      return;
+    }
+    if (urlToken) {
+      const verified = await verifyPasscode(relay, urlToken);
+      if (verified !== 'invalid') {
+        enterLibrary(verified === 'accepted' ? urlToken : undefined);
+        return;
+      }
+      message = 'Пароль из ссылки не подошёл. Введите пароль вручную.';
+    }
+  } catch {
+    message = 'Не удалось проверить доступ. Подключитесь к сети и попробуйте войти.';
+  }
+  authPhase = 'locked';
+  renderLock(message);
+}
+
+void startApp();
