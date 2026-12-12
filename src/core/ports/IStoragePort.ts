@@ -6,7 +6,7 @@ export interface IStoragePort {
 
   // Tracks
   listTracks(): Promise<LocalTrack[]>;
-  saveRemoteTrack(candidate: ExternalTrackCandidate): Promise<LocalTrack>;
+  saveRemoteTrack(candidate: ExternalTrackCandidate, addedAt?: number): Promise<LocalTrack>;
   attachDownloadedFileToTrack(
     trackId: string, audioBlob: Blob, fileName: string, mimeType: string, coverBlob?: Blob | null
   ): Promise<LocalTrack>;
@@ -16,7 +16,7 @@ export interface IStoragePort {
   findTrackBySha256(sha256: string): Promise<LocalTrack | null>;
   saveAudioFile(
     file: File | Blob,
-    meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'>,
+    meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'> & { addedAt?: number },
     coverBlob?: Blob | null
   ): Promise<LocalTrack>;
   getTrackPlayableFile(track: LocalTrack): Promise<File>;

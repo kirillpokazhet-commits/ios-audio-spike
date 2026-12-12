@@ -161,7 +161,7 @@ export class OpfsStorageAdapter implements IStoragePort {
     return this.db.tracks.orderBy('addedAt').reverse().toArray();
   }
 
-  async saveRemoteTrack(candidate: ExternalTrackCandidate): Promise<LocalTrack> {
+  async saveRemoteTrack(candidate: ExternalTrackCandidate, addedAt = Date.now()): Promise<LocalTrack> {
     if (!candidate.id || !candidate.sourceId || !candidate.downloadUrl) throw new Error('Нет ссылки на трек');
     return this.db.transaction('rw', this.db.tracks, async () => {
       const existing = await this.db.tracks.where('sourceTrackId').equals(candidate.id).first();
@@ -178,7 +178,7 @@ export class OpfsStorageAdapter implements IStoragePort {
         sizeBytes: 0,
         fileName: '',
         mimeType: '',
-        addedAt: Date.now(),
+        addedAt,
       };
       await this.db.tracks.add(track);
       return track;
@@ -254,7 +254,7 @@ export class OpfsStorageAdapter implements IStoragePort {
 
   async saveAudioFile(
     file: File | Blob,
-    meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'>,
+    meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'> & { addedAt?: number },
     coverBlob?: Blob | null
   ): Promise<LocalTrack> {
     if (meta.sourceTrackId) {
@@ -275,7 +275,7 @@ export class OpfsStorageAdapter implements IStoragePort {
 
     const startMs = performance.now();
     const files = await this.writeFiles(crypto.randomUUID(), file, meta.fileName, coverBlob);
-    const record: LocalTrack = { ...meta, ...files, isDownloaded: true, sha256, addedAt: Date.now() };
+    const record: LocalTrack = { ...meta, ...files, isDownloaded: true, sha256, addedAt: meta.addedAt ?? Date.now() };
     try {
       if (broken) {
         // Повторный импорт восстанавливает потерянный файл без смены ID и связей.
@@ -332,9 +332,9 @@ export class OpfsStorageAdapter implements IStoragePort {
           blob: coverBlob,
         });
         coverOpfsPath = coverName;
-      } catch {
-        await this.cleanupFailedWrite({ opfsPath: '', coverOpfsPath: coverName });
-        diagLog.log('OPFS', 'Не удалось сохранить обложку');
+      } catch (err) {
+        await this.cleanupFailedWrite({ opfsPath, coverOpfsPath: coverName });
+        throw err;
       }
     }
 

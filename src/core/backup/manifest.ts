@@ -45,9 +45,10 @@ export function parseManifestJson(raw: string): PlaylistsBackupManifest {
         !['title', 'artist', 'album', 'fileName', 'mimeType'].every((k) => typeof t[k] === 'string') ||
         !['addedAt', 'durationSec', 'sizeBytes'].every((k) => typeof t[k] === 'number' && Number.isFinite(t[k]) && t[k] >= 0) ||
         !['sourceTrackId', 'remoteSourceId', 'lyricsPlain', 'lyricsSynced'].every((k) => t[k] === undefined || typeof t[k] === 'string') ||
+        !Number.isSafeInteger(t.sizeBytes) ||
         (t.isDownloaded !== undefined && typeof t.isDownloaded !== 'boolean') ||
         (t.sha256 !== undefined && !hash(t.sha256)) ||
-        !validUrl(t.remoteDownloadUrl) || (t.remoteCoverUrl && typeof t.remoteCoverUrl !== 'string') ||
+        !validUrl(t.remoteDownloadUrl) || (t.remoteCoverUrl !== undefined && typeof t.remoteCoverUrl !== 'string') ||
         !path(t.archiveAudioPath) || !path(t.archiveCoverPath) ||
         (t.isDownloaded === false && (!t.sourceTrackId || !t.remoteSourceId || !t.remoteDownloadUrl || t.archiveAudioPath))) throw invalid;
     if (typeof t.archiveAudioPath === 'string') {

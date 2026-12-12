@@ -85,6 +85,38 @@ test('validate schema, identifiers and playlist references', async () => {
   }
 });
 
+test('round trip preserves a mixed playlist, dates, cover, lyrics and old Muzonov references', async () => {
+  const remote = { ...tracks[0], id: 'cloud', sourceTrackId: 'muzonov:old',
+    remoteDownloadUrl: 'https://muzonov.net/one.mp3', remoteSourceId: 'muzonov',
+    sha256: undefined, isDownloaded: false, opfsPath: '', sizeBytes: 0 };
+  const local = { ...tracks[1], coverOpfsPath: 'art.jpg' };
+  const files = await prepareFullLibraryBackup({
+    ...source, listTracks: async () => [remote, local],
+    listPlaylists: async () => [{ ...playlist, trackIds: ['cloud', 't1'] }],
+    getTrackPlayableFile: async () => new Blob([bytes[1]]),
+    getTrackCoverBlob: async () => new Blob(['art']),
+  });
+  const db = destination();
+  const save = db.saveAudioFile;
+  db.saveAudioFile = async (file, meta, cover) => {
+    assert.equal(await cover.text(), 'art');
+    return save(file, meta);
+  };
+  db.saveRemoteTrack = async (candidate, addedAt) => {
+    assert.match(candidate.id, /^muzonov:[0-9a-f]{64}$/);
+    const t = { ...remote, id: 'restored', sourceTrackId: candidate.id, addedAt };
+    db.library.push(t);
+    return t;
+  };
+  db.saveTrackLyrics = async (id, meta) => assert.equal(meta.lyricsPlain, 'verse');
+  const result = await restoreFromBackupFiles(files, db);
+  assert.equal(result.failedFiles, 0);
+  assert.equal(result.restoredTracks, 2);
+  assert.deepEqual(db.lists.get('p').trackIds, ['restored', db.library[0].id]);
+  assert.deepEqual(db.library.map(t => t.addedAt), [2, 1]);
+  assert.equal((await restoreFromBackupFiles(files, db)).skippedDuplicates, 2);
+});
+
 test('ZIP32 size and count limits are enforced before reading data', async () => {
   const entry = { name: 'test', data: { size: 2 ** 30 } };
   await assert.rejects(buildZipStoreBlob(Array(4).fill(entry)), /ZIP32/);

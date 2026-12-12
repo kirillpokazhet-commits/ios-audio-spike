@@ -153,6 +153,7 @@ export async function exportTrackToFiles(track: LocalTrack, storage: IStoragePor
 
 function portableMetadata(track: BackupTrackEntry) {
   return {
+    addedAt: track.addedAt,
     sourceTrackId: track.sourceTrackId,
     remoteSourceId: track.remoteSourceId,
     remoteDownloadUrl: track.remoteDownloadUrl,
@@ -391,6 +392,7 @@ async function mergeManifestPlaylists(
       }
     }
 
+    if (bpl.trackIds.length && !resolvedTrackIds.length) continue;
     const existing = existingById.get(bpl.id);
 
     if (existing) {
@@ -409,7 +411,7 @@ async function mergeManifestPlaylists(
         id: bpl.id || (crypto.randomUUID ? crypto.randomUUID() : `pl-${Date.now()}-${Math.random()}`),
         name: bpl.name || 'Восстановленный плейлист',
         trackIds: resolvedTrackIds,
-        createdAt: bpl.createdAt || Date.now(),
+        createdAt: bpl.createdAt,
         isSystem: bpl.isSystem,
       };
       await storage.upsertPlaylist(newPl);
@@ -442,9 +444,6 @@ export async function restoreFromBackupFiles(
 
   if (files.length === 0) return summary;
 
-  onProgress?.('Проверка существующих хэшей...');
-  await storage.ensureTrackHashes();
-
   const manifests: PlaylistsBackupManifest[] = [];
   const idMap = new Map<string, string>();
   const looseAudioFiles: File[] = [];
@@ -464,6 +463,9 @@ export async function restoreFromBackupFiles(
       if (t.remoteSourceId === 'muzonov' && t.remoteDownloadUrl) t.sourceTrackId = await muzonovId(t.remoteDownloadUrl);
     }
   }
+  onProgress?.('Проверка существующих хэшей...');
+  await storage.ensureTrackHashes();
+
   for (const { entries, manifest: zipManifest, prefix } of archives) {
     const entryByPath = new Map(entries.map((e) => [e.name, e]));
     if (zipManifest) {
@@ -495,15 +497,6 @@ export async function restoreFromBackupFiles(
             throw new Error('Размер или SHA-256 не совпадает с манифестом');
           }
 
-          if (sha256) {
-            const existing = await storage.findTrackBySha256(sha256);
-            if (existing) {
-              idMap.set(meta.id, existing.id);
-              summary.skippedDuplicates++;
-              continue;
-            }
-          }
-
           let coverBlob: Blob | null = null;
           if (meta.archiveCoverPath) {
             const cEntry =
@@ -511,6 +504,13 @@ export async function restoreFromBackupFiles(
               entryByPath.get(`${prefix}${meta.archiveCoverPath}`);
             if (!cEntry) throw new Error('Нет обложки из манифеста');
             coverBlob = await cEntry.getBlob('image/jpeg');
+          }
+
+          const existing = await storage.findTrackBySha256(sha256);
+          if (existing) {
+            idMap.set(meta.id, existing.id);
+            summary.skippedDuplicates++;
+            continue;
           }
 
           const newId = crypto.randomUUID ? crypto.randomUUID() : `rst-${Date.now()}-${Math.random()}`;
@@ -637,7 +637,7 @@ export async function restoreFromBackupFiles(
       }
       try {
         const existing = bySource.get(candidate.id);
-        const saved = existing || await storage.saveRemoteTrack(candidate);
+        const saved = existing || await storage.saveRemoteTrack(candidate, meta.addedAt);
         idMap.set(meta.id, saved.id);
         if (existing) {
           summary.skippedDuplicates++;
