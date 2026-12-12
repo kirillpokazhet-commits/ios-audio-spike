@@ -15,6 +15,7 @@ import { downloadCandidateToLibrary } from './core/sources/downloadService';
 import { remoteCandidate } from './core/sources/remoteTrack';
 import { isDownloaded } from './core/types';
 import { findLyrics, parseLrc, type LyricLine } from './core/sources/lyricsService';
+import { storageError } from './core/storageError';
 import { computeBlobSha256 } from './core/hash';
 import { checkAuthRequired, clearRememberedAuth, isAuthRemembered, rememberAuth, takeUrlToken, verifyPasscode } from './core/authLock';
 import { cleanTag, readAudioTags } from './core/import/tagReader';
@@ -109,6 +110,7 @@ const lyricsMessages = new Map<string, string>();
 let showSettings = false;
 let backupBusy = false;
 let updatingApp = false;
+let integrityReport: string[] | null = null;
 let backupStatus: string | null = null;
 let toastState: { text: string; kind: 'ok' | 'info' | 'err' } | null = null;
 let toastTimer: number | null = null;
@@ -359,6 +361,7 @@ function parseFileName(fileName: string): { artist: string; title: string } {
 }
 
 async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
+  integrityReport = null;
   const previous = new Map(tracks.map((t) => [t.id, t.opfsPath]));
   tracks = await storage.listTracks();
   playlists = await storage.listPlaylists();
@@ -419,6 +422,7 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
           totals[result.added ? 'added' : 'duplicates']++;
         }
       } catch (error) {
+        if (error instanceof Error && error.name === 'QuotaExceededError') throw error;
         totals.failed++;
         diagLog.log('ERROR', 'Импорт "' + file.name + '": ' + String(error));
       }
@@ -434,7 +438,8 @@ async function handleImportFiles(fileList: FileList | null): Promise<void> {
     if (summary) showToast(summary, failed ? 'err' : added || archived ? 'ok' : 'info');
   } catch (error) {
     diagLog.log('ERROR', 'Обновление медиатеки после импорта: ' + String(error));
-    showToast('Не удалось обновить медиатеку после импорта', 'err');
+    await refreshLibrary(true).catch(() => {});
+    showToast(storageError(error), 'err', 6500);
   } finally {
     importingFiles = false;
   }
@@ -454,6 +459,7 @@ async function importAlbum(file: File, totals: { archived: number; duplicates: n
       trackIds.add(result.track.id);
       totals[result.added ? 'archived' : 'duplicates']++;
     } catch (error) {
+      if (error instanceof Error && error.name === 'QuotaExceededError') throw error;
       totals.failed++;
       diagLog.log('ERROR', 'Импорт "' + entry.name + '": ' + String(error));
     }
@@ -475,9 +481,33 @@ async function handleExportTrack(trackId: string): Promise<void> {
       showToast(`«${track.title}» скачан`, 'ok');
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
     diagLog.log('ERROR', `Экспорт трека ошибка: ${msg}`);
     showToast(`Ошибка экспорта: ${msg}`, 'err');
+  }
+}
+
+async function checkLibrary(): Promise<void> {
+  if (backupBusy || importingFiles || downloadProgressMap.size) {
+    return showToast('Дождитесь завершения загрузок и импорта');
+  }
+  backupBusy = true;
+  integrityReport = null;
+  backupStatus = 'Проверка медиатеки…';
+  render();
+  try {
+    integrityReport = await storage.checkIntegrity((stage) => {
+      backupStatus = stage;
+      const el = document.getElementById('backup-status-text');
+      if (el) el.textContent = stage;
+    });
+    quota = await storage.getQuotaInfo();
+  } catch (error) {
+    integrityReport = [storageError(error)];
+  } finally {
+    backupBusy = false;
+    backupStatus = null;
+    render();
   }
 }
 
@@ -498,7 +528,7 @@ async function handleFullBackup(): Promise<void> {
       showToast(`Бэкап готов: ${res.tracksCount} треков (${formatBytes(res.sizeBytes)})`, 'ok', 4500);
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
     diagLog.log('ERROR', `Полный бэкап ошибка: ${msg}`);
     showToast(`Ошибка бэкапа: ${msg}`, 'err', 4500);
   } finally {
@@ -519,7 +549,7 @@ async function handlePlaylistsJsonBackup(): Promise<void> {
       showToast('Файл playlists-backup.json сохранён', 'ok');
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
     diagLog.log('ERROR', `Экспорт playlists-backup.json ошибка: ${msg}`);
     showToast(`Ошибка экспорта JSON: ${msg}`, 'err');
   } finally {
@@ -552,7 +582,7 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
       5000
     );
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = storageError(err);
     diagLog.log('ERROR', `Восстановление ошибка: ${msg}`);
     showToast(`Ошибка восстановления: ${msg}`, 'err', 4500);
   } finally {
@@ -621,7 +651,7 @@ async function handleSearch(): Promise<void> {
     }
   } catch (err) {
     searchResults = [];
-    searchError = err instanceof Error ? err.message : String(err);
+    searchError = storageError(err);
     diagLog.log('ERROR', `Поиск ошибка: ${searchError}`);
   } finally {
     if (!searchQuery.trim()) {
@@ -669,7 +699,7 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
     }
   } catch (err) {
     downloadProgressMap.delete(candidate.id);
-    const message = `Не удалось скачать "${candidate.title}": ${err instanceof Error ? err.message : String(err)}`;
+    const message = `Не удалось скачать "${candidate.title}": ${storageError(err)}`;
     diagLog.log('ERROR', message);
     render();
     showToast(message, 'err');
@@ -1753,14 +1783,20 @@ function renderSettingsModal(): string {
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:8px;font-size:13px">
-          <div>Хранилище OPFS: <b>${quota.opfsSupported ? 'OK' : 'Нет'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
+          <div>OPFS: <b>${quota.opfsSupported ? 'доступно' : 'недоступно'}</b> · Занято: <b>${formatBytes(quota.usageBytes)}</b></div>
+          <div>Доступно примерно: ${quota.quotaBytes ? formatBytes(Math.max(0, quota.quotaBytes - quota.usageBytes)) : 'нет данных'}</div>
+          <div>Постоянное хранение: ${quota.persisted ? 'включено' : 'не подтверждено'}</div>
+          <button id="check-integrity" ${busy || !quota.opfsSupported ? 'disabled' : ''}>Проверить медиатеку</button>
+          ${integrityReport ? integrityReport.length
+            ? `<div class="log-box" role="status">Замечания (${integrityReport.length}):\n${esc(integrityReport.join('\n'))}</div>`
+            : '<div class="ok" role="status">Проверка завершена. Ошибок не найдено.</div>' : ''}
           <div style="display:flex;align-items:center;justify-content:space-between">
             <span>Фоновый переход iOS:</span>
             <button id="set-mode" class="sm">${playerState.transitionMode === 'pre-end' ? 'Pre-end (-0.45s)' : 'Standard (ended)'}</button>
           </div>
         </div>
 
-        <div class="log-box">${esc(logText || 'Лог пуст')}</div>
+        <div class="log-box diagnostic-log">${esc(logText || 'Лог пуст')}</div>
       </div>
     </div>
   `;
@@ -2219,9 +2255,19 @@ function bindDomEvents(): void {
     el.addEventListener('click', async () => {
       const id = el.dataset.delTrack;
       if (!id) return;
+      const track = tracks.find((entry) => entry.id === id);
+      if (!track) return;
+      const warning = isDownloaded(track) && !remoteCandidate(track)
+        ? ' Файл будет удалён с устройства. Без копии его не восстановить.' : '';
+      if (!confirm('Удалить «' + track.title + '» из медиатеки и всех плейлистов?' + warning)) return;
       trackMenuId = null;
       if (playerState.currentTrack?.id === id) engine.stop();
-      await storage.deleteTrack(id);
+      try {
+        await storage.deleteTrack(id);
+      } catch (err) {
+        render();
+        return showToast(storageError(err), 'err');
+      }
       coverUrls.delete(id);
       coverColors.delete(id);
       removeTrackFromQueue(id);
@@ -2295,6 +2341,7 @@ function bindDomEvents(): void {
 
   document.getElementById('btn-pl-delete')?.addEventListener('click', async () => {
     if (!selectedPlaylistId) return;
+    if (!confirm('Удалить плейлист? Треки останутся в медиатеке.')) return;
     await storage.deletePlaylist(selectedPlaylistId);
     selectedPlaylistId = null;
     await refreshLibrary();
@@ -2441,6 +2488,7 @@ function bindDomEvents(): void {
   });
 
   // Settings modal
+  document.getElementById('check-integrity')?.addEventListener('click', () => void checkLibrary());
   document.getElementById('btn-update-app')?.addEventListener('click', () => void updateApp());
   document.getElementById('btn-lock-app')?.addEventListener('click', lockApp);
   document.getElementById('set-close')?.addEventListener('click', () => {
@@ -2540,7 +2588,7 @@ engine.subscribe((state) => {
 
 diagLog.subscribe((entries) => {
   logs = entries;
-  const box = document.querySelector('.log-box');
+  const box = document.querySelector('.diagnostic-log');
   if (box) box.textContent = formatLog() || 'Лог пуст';
 });
 
@@ -2575,7 +2623,10 @@ function enterLibrary(token?: string): void {
   render();
   if (!libraryStarted) {
     libraryStarted = true;
-    void bootstrap();
+    void bootstrap().catch((error) => {
+      libraryStarted = false;
+      showToast('Медиатека недоступна. ' + storageError(error) + ' Повторите запуск.', 'err', 8000);
+    });
   }
   if (!saved) showToast('Вход действует до перезагрузки страницы. Браузер запретил сохранение.', 'info');
 }
