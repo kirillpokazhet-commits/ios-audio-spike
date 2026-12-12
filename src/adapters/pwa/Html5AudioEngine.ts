@@ -7,6 +7,27 @@ import { getOfflineArtworkUrl } from './artworkGenerator';
 
 const PRE_END_THRESHOLD_SEC = 0.45;
 
+type PlaybackActions = Record<'play' | 'pause' | 'previoustrack' | 'nexttrack' | 'seekto', MediaSessionActionHandler>;
+
+export function setPlaybackActions(actions: PlaybackActions | null): void {
+  if (!('mediaSession' in navigator)) return;
+  const set = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+    try {
+      navigator.mediaSession.setActionHandler(action, handler);
+    } catch {
+      // Поддержка отдельных команд зависит от браузера.
+    }
+  };
+  // WebKit выбирает кнопки перемотки, если оставить их при смене трека.
+  set('seekbackward', null);
+  set('seekforward', null);
+  set('play', actions?.play ?? null);
+  set('pause', actions?.pause ?? null);
+  set('previoustrack', actions?.previoustrack ?? null);
+  set('nexttrack', actions?.nexttrack ?? null);
+  set('seekto', actions?.seekto ?? null);
+}
+
 interface NavigatorWithAudioSession extends Navigator {
   audioSession?: {
     type: 'auto' | 'playback' | 'transient' | 'transient-solo' | 'ambient' | 'play-and-record';
@@ -41,6 +62,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
   private playVersion = 0;
   private isTransitioning = false;
   private lastPositionSyncTs = 0;
+  private previewActive = false;
 
   private listeners = new Set<PlayerStateListener>();
 
@@ -50,7 +72,6 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.audio.preload = 'auto';
     this.audio.setAttribute('playsinline', '');
     this.bindAudioEvents();
-    this.bindMediaSessionHandlers();
     this.bindVisibilityLogging();
   }
 
@@ -80,11 +101,16 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
   private bindAudioEvents(): void {
     this.audio.addEventListener('play', () => {
+      if (this.audio.paused || this.currentIndex < 0) return;
       this.status = 'playing';
       this.errorMessage = null;
       this.updateMediaPlaybackState('playing');
       this.syncPositionState(true);
       this.notify();
+    });
+
+    this.audio.addEventListener('playing', () => {
+      if (!this.audio.paused) this.bindMediaSessionHandlers();
     });
 
     this.audio.addEventListener('pause', () => {
@@ -131,7 +157,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     });
 
     this.audio.addEventListener('ended', () => {
-      if (this.isTransitioning) return;
+      if (this.previewActive || this.isTransitioning || this.currentIndex < 0 || !this.audio.ended) return;
       void this.handleTrackAdvance('ended-auto');
     });
 
@@ -149,7 +175,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
   private async handleTrackAdvance(reason: string): Promise<void> {
     if (this.repeat === 'one' && this.currentIndex >= 0) {
       this.seekTo(0);
-      await this.audio.play().catch(() => {});
+      await this.playAudio().catch(() => {});
       return;
     }
 
@@ -163,32 +189,57 @@ export class Html5AudioEngine implements IAudioEnginePort {
     await this.next(reason);
   }
 
+  private async playAudio(): Promise<void> {
+    const version = this.playVersion;
+    await this.audio.play();
+    if (version === this.playVersion) this.bindMediaSessionHandlers();
+  }
+
   private bindMediaSessionHandlers(): void {
-    if (!('mediaSession' in navigator)) return;
-
-    const safeSet = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
-      try {
-        navigator.mediaSession.setActionHandler(action, handler);
-      } catch {
-        // ignore
-      }
-    };
-
-    safeSet('play', () => void this.togglePlayPause());
-    safeSet('pause', () => this.audio.pause());
-    safeSet('previoustrack', () => void this.previous('lockscreen'));
-    safeSet('nexttrack', () => void this.next('lockscreen'));
-    safeSet('seekto', (details) => {
-      if (typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
-        this.seekTo(details.seekTime);
-      }
+    if (this.previewActive || !this.activeQueue.length || this.currentIndex < 0) return;
+    setPlaybackActions({
+      play: () => { if (this.audio.paused) void this.togglePlayPause(); },
+      pause: () => this.audio.pause(),
+      previoustrack: () => void this.previous('lockscreen'),
+      nexttrack: () => void this.next('lockscreen'),
+      seekto: ({ seekTime }) => {
+        if (typeof seekTime === 'number' && Number.isFinite(seekTime)) this.seekTo(seekTime);
+      },
     });
-    safeSet('seekbackward', null);
-    safeSet('seekforward', null);
+  }
+
+  // Оба audio используют одну Media Session, включая отложенные события pause и загрузку обложки.
+  setPreviewActive(active: boolean): void {
+    this.previewActive = active;
+    if (active) {
+      this.applyAudioSession();
+      if (this.isTransitioning) this.stop();
+      else this.audio.pause();
+    }
+    this.clearMediaSession();
+    const track = this.activeQueue[this.currentIndex];
+    if (!active && track && !this.isTransitioning) {
+      this.bindMediaSessionHandlers();
+      this.updateMediaPlaybackState(this.audio.paused ? 'paused' : 'playing');
+      void this.updateMediaMetadata(track, this.currentIndex);
+      this.syncPositionState(true);
+    }
+  }
+
+  private clearMediaSession(): void {
+    if (!('mediaSession' in navigator)) return;
+    setPlaybackActions(null);
+    navigator.mediaSession.metadata = null;
+    navigator.mediaSession.playbackState = 'none';
+    try {
+      navigator.mediaSession.setPositionState?.();
+    } catch {
+      // Некоторые версии WebKit не поддерживают сброс позиции.
+    }
   }
 
   private updateMediaPlaybackState(state: MediaSessionPlaybackState): void {
-    if ('mediaSession' in navigator) {
+    if (!this.previewActive && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = state;
     }
   }
@@ -198,6 +249,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     try {
       const localCover = await this.storage.getTrackCoverUrl(track);
       const artworkUrl = localCover || (await getOfflineArtworkUrl(track.id, index, track.title));
+      if (this.previewActive || this.activeQueue[this.currentIndex] !== track) return;
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title,
         artist: track.artist || 'Неизвестный исполнитель',
@@ -210,7 +262,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
   }
 
   private syncPositionState(force: boolean): void {
-    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (this.previewActive || !('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
     const now = performance.now();
     if (!force && now - this.lastPositionSyncTs < 1000) return;
 
@@ -420,7 +472,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
       this.audio.src = url;
       this.audio.load();
-      await this.audio.play();
+      await this.playAudio();
       if (version !== this.playVersion) return;
 
       const elapsed = (performance.now() - startMs).toFixed(0);
@@ -456,9 +508,11 @@ export class Html5AudioEngine implements IAudioEnginePort {
 
     if (this.audio.paused) {
       this.applyAudioSession();
+      const version = this.playVersion;
       try {
-        await this.audio.play();
+        await this.playAudio();
       } catch (err) {
+        if (version !== this.playVersion || this.previewActive) return;
         const msg = err instanceof Error ? err.message : String(err);
         this.status = 'error';
         this.errorMessage = msg;
@@ -504,7 +558,7 @@ export class Html5AudioEngine implements IAudioEnginePort {
     this.clearPreload();
     this.currentIndex = -1;
     this.status = 'idle';
-    this.updateMediaPlaybackState('none');
+    if (!this.previewActive) this.clearMediaSession();
     this.notify();
   }
 
