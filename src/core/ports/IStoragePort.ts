@@ -18,7 +18,7 @@ export interface IStoragePort {
     file: File | Blob,
     meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'> & { addedAt?: number },
     coverBlob?: Blob | null,
-    restore?: { shareWith?: LocalTrack }
+    restore?: { shareWith?: LocalTrack; repair?: LocalTrack }
   ): Promise<LocalTrack>;
   getTrackPlayableFile(track: LocalTrack): Promise<File>;
   getTrackCoverUrl(track: LocalTrack): Promise<string | null>;

@@ -416,6 +416,7 @@ let importingFiles = false;
 
 async function handleImportFiles(fileList: FileList | null): Promise<void> {
   if (!fileList?.length || importingFiles) return;
+  if (!navigator.storage?.getDirectory) return showToast('Браузер не поддерживает хранение аудио (OPFS).', 'err');
   if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
   importingFiles = true;
   const totals = { added: 0, archived: 0, duplicates: 0, failed: 0 };
@@ -577,17 +578,27 @@ async function handleRestoreBackup(fileList: FileList | null): Promise<void> {
       backupStatus = stage;
       const el = document.getElementById('backup-status-text');
       if (el) el.textContent = stage;
+    }, ({ required, available }) => {
+      const estimate = 'Для файлов понадобится примерно ' + formatBytes(required) +
+        '. Доступно по оценке браузера — ' + (available === null ? 'неизвестно' : formatBytes(available)) + '.';
+      if (available !== null && required > available) {
+        return confirm(estimate + ' Места может не хватить. Начать частичное восстановление?');
+      }
+      return confirm(estimate + ' Восстановить медиатеку?');
     });
+    if (summary.cancelled) return;
     await refreshLibrary(true);
     backupIssues = summary.issues;
+    if (summary.stoppedForSpace) return showToast('Восстановление приостановлено. Освободите место.', 'err', 6500);
     const parts: string[] = [];
     if (summary.restoredTracks > 0) parts.push(`треков +${summary.restoredTracks}`);
     if (summary.restoredPlaylists > 0) parts.push(`плейлистов: ${summary.restoredPlaylists}`);
     if (summary.skippedDuplicates > 0) parts.push(`дублей пропущено: ${summary.skippedDuplicates}`);
     if (summary.failedFiles > 0) parts.push(`ошибок: ${summary.failedFiles}`);
+    if (summary.missingLinks > 0) parts.push('пропущено связей — ' + summary.missingLinks);
     showToast(
       parts.length > 0 ? `Восстановлено: ${parts.join(', ')}` : 'Новых данных для восстановления не найдено',
-      summary.failedFiles > 0 ? 'info' : 'ok',
+      summary.issues.length ? 'info' : 'ok',
       5000
     );
   } catch (err) {
@@ -668,6 +679,7 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
   }
   if (backupBusy || updatingApp) return showToast('Дождитесь завершения текущей операции');
   if (downloadProgressMap.size >= 2) return showToast('Уже скачиваются два трека. Дождитесь завершения одного из них.');
+  if (!navigator.storage?.getDirectory) return showToast('Браузер не поддерживает хранение аудио (OPFS).', 'err');
   const local = findLocalBySourceId(candidate.id);
   if (local && isDownloaded(local)) return;
   const provider = providers.find((p) => p.id === candidate.sourceId);

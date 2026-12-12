@@ -21,11 +21,19 @@ const source = {
 
 function destination() {
   const library = [], lists = new Map();
+  const files = new Map(), covers = new Map();
   return {
     library, lists, ensureTrackHashes: async () => {}, listTracks: async () => library,
     listPlaylists: async () => [...lists.values()], upsertPlaylist: async pl => lists.set(pl.id, pl),
     findTrackBySha256: async sha => library.find(t => t.sha256 === sha),
-    saveAudioFile: async (file, meta) => { library.push(meta); return meta; },
+    getTrackPlayableFile: async track => files.get(track.id),
+    getTrackCoverBlob: async track => covers.get(track.id),
+    saveAudioFile: async (file, meta, cover) => {
+      files.set(meta.id, file);
+      covers.set(meta.id, cover);
+      library.push(meta);
+      return meta;
+    },
   };
 }
 
@@ -100,7 +108,7 @@ test('round trip preserves a mixed playlist, dates, cover, lyrics and old Muzono
   const save = db.saveAudioFile;
   db.saveAudioFile = async (file, meta, cover) => {
     assert.equal(await cover.text(), 'art');
-    return save(file, meta);
+    return save(file, meta, cover);
   };
   db.saveRemoteTrack = async (candidate, addedAt) => {
     assert.match(candidate.id, /^muzonov:[0-9a-f]{64}$/);
@@ -121,4 +129,58 @@ test('ZIP32 size and count limits are enforced before reading data', async () =>
   const entry = { name: 'test', data: { size: 2 ** 30 } };
   await assert.rejects(buildZipStoreBlob(Array(4).fill(entry)), /ZIP32/);
   await assert.rejects(buildZipStoreBlob(Array(65535).fill(entry)), /ZIP32/);
+});
+
+test('identical audio retains both cards, their order and metadata across repeat restores', async () => {
+  const second = { ...tracks[0], id: 't1', title: 'Edit', artist: 'New artist', lyricsPlain: 'other' };
+  const files = await prepareFullLibraryBackup({
+    ...source, listTracks: async () => [tracks[0], second],
+    getTrackPlayableFile: async () => new Blob([bytes[0]]),
+  });
+  const db = destination();
+  const result = await restoreFromBackupFiles(files, db);
+  assert.equal(result.restoredTracks, 2);
+  assert.equal(result.missingLinks, 0);
+  assert.deepEqual(db.lists.get('p').trackIds, ['t1', 't0']);
+  assert.equal(db.library[1].lyricsPlain, 'other');
+  assert.equal(db.library[1].artist, 'New artist');
+  assert.equal((await restoreFromBackupFiles(files, db)).skippedDuplicates, 2);
+  assert.equal(db.library.length, 2);
+});
+
+test('JSON reports unresolved playlist links and never trusts a conflicting ID over a hash', async () => {
+  const [zip] = await prepareFullLibraryBackup(source);
+  const json = new File([await (await readZipEntries(zip))[0].getBlob()], 'playlists.json');
+  const db = destination();
+  db.library.push({ ...tracks[0], sha256: '0'.repeat(64) }, { ...tracks[0], id: 'correct' });
+  const result = await restoreFromBackupFiles([json], db);
+  assert.equal(result.missingLinks, 1);
+  assert.match(result.issues[0], /Mix.*Song 1/);
+  assert.deepEqual(db.lists.get('p').trackIds, ['correct']);
+});
+
+test('estimate before writing, report interruption, then safely resume with the same archive', async () => {
+  const files = await prepareFullLibraryBackup(source);
+  const db = destination();
+  db.getQuotaInfo = async () => ({ quotaBytes: 5000, usageBytes: 100 });
+  const cancelled = await restoreFromBackupFiles(files, db, undefined, space => {
+    assert.deepEqual(space, { required: 8192, available: 4900 });
+    return false;
+  });
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(db.library.length, 0);
+  const save = db.saveAudioFile;
+  db.saveAudioFile = async (...args) => {
+    if (db.library.length) throw new DOMException('Full', 'QuotaExceededError');
+    return save(...args);
+  };
+  const partial = await restoreFromBackupFiles(files, db);
+  assert.equal(partial.stoppedForSpace, true);
+  assert.equal(partial.restoredTracks, 1);
+  assert.equal(db.lists.size, 0);
+  db.saveAudioFile = save;
+  const done = await restoreFromBackupFiles(files, db);
+  assert.equal(done.skippedDuplicates, 1);
+  assert.equal(done.restoredTracks, 1);
+  assert.deepEqual(db.lists.get('p').trackIds, playlist.trackIds);
 });

@@ -259,7 +259,7 @@ export class OpfsStorageAdapter implements IStoragePort {
     file: File | Blob,
     meta: Omit<LocalTrack, 'opfsPath' | 'sizeBytes' | 'addedAt'> & { addedAt?: number },
     coverBlob?: Blob | null,
-    restore?: { shareWith?: LocalTrack }
+    restore?: { shareWith?: LocalTrack; repair?: LocalTrack }
   ): Promise<LocalTrack> {
     if (!restore && meta.sourceTrackId) {
       // При восстановлении ZIP у старых файлов может совпадать ID источника, но отличаться SHA-256.
@@ -268,8 +268,9 @@ export class OpfsStorageAdapter implements IStoragePort {
       if (track) return this.attachDownloadedFileToTrack(track.id, file, meta.fileName, meta.mimeType, coverBlob);
     }
     const sha256 = meta.sha256 ?? (await computeBlobSha256(file));
-    const broken = !restore && sha256 ? await this.db.tracks.where('sha256').equals(sha256).first() : undefined;
-    if (sha256 && broken) {
+    const broken = restore ? restore.repair :
+      sha256 ? await this.db.tracks.where('sha256').equals(sha256).first() : undefined;
+    if (!restore && sha256 && broken) {
       const existing = await this.findTrackBySha256(sha256);
       if (existing) {
         diagLog.log('OPFS', `Дубль по SHA-256 пропущен: "${meta.artist} — ${meta.title}" (уже есть "${existing.title}")`);
@@ -282,7 +283,7 @@ export class OpfsStorageAdapter implements IStoragePort {
       if (broken) {
         const current = await this.db.tracks.get(broken.id);
         if (!current || current.opfsPath !== broken.opfsPath) throw new Error('Трек изменился. Повторите импорт');
-        const track = { ...current, ...files, isDownloaded: true, fileName: meta.fileName,
+        const track = { ...current, ...files, sha256, isDownloaded: true, fileName: meta.fileName,
           mimeType: meta.mimeType, coverOpfsPath: files.coverOpfsPath ?? current.coverOpfsPath };
         await this.db.tracks.put(track);
         job = await this.scheduleDelete({ opfsPath: current.opfsPath,
@@ -312,6 +313,7 @@ export class OpfsStorageAdapter implements IStoragePort {
     shared?: LocalTrack, requireCover = false
   ): Promise<LocalTrack> {
     if (!file.size) throw new Error('Пустой аудиофайл');
+    if (!navigator.storage?.getDirectory) throw new Error('Браузер не поддерживает хранение аудио (OPFS).');
     const id = crypto.randomUUID();
     const ext = fileName.match(/\.[a-z0-9]{2,5}$/i)?.[0] || '.mp3';
     const paths = { opfsPath: shared ? '' : id + ext, coverOpfsPath: cover?.size ? id + '.jpg' : undefined };
