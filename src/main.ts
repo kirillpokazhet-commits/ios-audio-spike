@@ -1,8 +1,11 @@
 import imusicCatalog from '../relay/collections.json';
 import './styles.css';
-import { registerSW } from 'virtual:pwa-register';
+import { installUpdate, registerApp } from './adapters/pwa/appUpdates';
 import { OpfsStorageAdapter } from './adapters/pwa/OpfsStorageAdapter';
-import { Html5AudioEngine, setPlaybackActions } from './adapters/pwa/Html5AudioEngine';
+import { clearOfflineArtwork } from './adapters/pwa/artworkGenerator';
+import { PlaybackPersistence } from './adapters/pwa/PlaybackPersistence';
+import { PlaybackCoordinator } from './adapters/pwa/PlaybackCoordinator';
+import { Html5AudioEngine } from './adapters/pwa/Html5AudioEngine';
 import { diagLog } from './core/logger';
 import { ImusicProvider } from './core/sources/ImusicProvider';
 import { YouTubeProvider } from './core/sources/YouTubeProvider';
@@ -43,8 +46,10 @@ let authPhase: 'checking' | 'locked' | 'open' = rememberedAuth ? 'open' : 'check
 let libraryStarted = false;
 
 const storage = new OpfsStorageAdapter();
-const engine = new Html5AudioEngine(storage, resolveRemoteStreamUrl);
+const playback = new PlaybackCoordinator();
+const engine = new Html5AudioEngine(storage, resolveRemoteStreamUrl, playback);
 
+const persistence = new PlaybackPersistence(engine);
 const imusic = new ImusicProvider();
 const audius = new AudiusProvider();
 const providers: ISourceProvider[] = [
@@ -72,7 +77,7 @@ let selectedProviderId = 'all';
 
 let tracks: LocalTrack[] = [];
 let playlists: Playlist[] = [];
-let coverUrls = new Map<string, string>();
+let tracksById = new Map<string, LocalTrack>();
 const coverColors = new Map<string, string>();
 let quota: StorageQuotaInfo = { usageBytes: 0, quotaBytes: 0, persisted: false, opfsSupported: false };
 let playerState: PlayerStateSnapshot = engine.getState();
@@ -155,7 +160,7 @@ function stopPreview(): void {
   previewAudio.pause();
   previewAudio.removeAttribute('src');
   previewAudio.load();
-  engine.setPreviewActive(false);
+  if (playback.release('preview')) engine.restoreSession();
   syncPlaybackDom();
 }
 
@@ -175,6 +180,7 @@ function updatePreviewProgress(): void {
   if (!previewCandidate) return;
   const duration = Number.isFinite(previewAudio.duration) && previewAudio.duration > 0
     ? previewAudio.duration : previewCandidate.durationSec;
+  playback.position('preview', previewAudio);
   const position = previewAudio.currentTime;
   const elapsed = formatTime(position);
   const total = duration ? formatTime(duration) : '–:––';
@@ -194,34 +200,29 @@ function updatePreviewProgress(): void {
 
 function pausePreview(): void {
   previewVersion++;
+  previewState = 'paused';
   previewAudio.pause();
+  playback.state('preview', 'paused');
+  playback.position('preview', previewAudio, true);
+  syncPlaybackDom();
 }
 
 function bindPreviewSession(): void {
-  if (!previewCandidate || previewAudio.paused || !('mediaSession' in navigator)) return;
-  setPlaybackActions({
-    play: () => { if (previewAudio.paused) void playPreview(); },
-    pause: pausePreview,
-    previoustrack: previewPrev,
-    nexttrack: previewNext,
-    seekto: ({ seekTime }) => { if (seekTime !== undefined) seekPreview(seekTime); },
-  });
-  navigator.mediaSession.playbackState = 'playing';
+  if (!previewCandidate || previewAudio.paused || previewState === 'paused') return;
+  playback.bind('preview');
+  playback.state('preview', 'playing');
+  playback.position('preview', previewAudio, true);
 }
 
-function updatePreviewMetadata(candidate: ExternalTrackCandidate): void {
-  if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
-  try {
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: candidate.title,
-      artist: candidate.artist,
-      album: candidate.album || 'Превью',
-      artwork: candidate.coverUrl ? [{ src: candidate.coverUrl }] : [],
-    });
-  } catch {
-    // Некорректный адрес обложки не должен прерывать звук.
-    navigator.mediaSession.metadata = null;
-  }
+previewAudio.addEventListener('play', () => {
+  if (previewState === 'paused' || !playback.owns('preview') || playback.interrupted) previewAudio.pause();
+});
+for (const event of ['waiting', 'stalled']) {
+  previewAudio.addEventListener(event, () => {
+    if (!previewCandidate || previewAudio.paused || (event === 'stalled' && previewAudio.readyState >= 3)) return;
+    previewState = 'loading';
+    syncPlaybackDom();
+  });
 }
 
 for (const event of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked']) {
@@ -229,7 +230,7 @@ for (const event of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked']
 }
 
 previewAudio.addEventListener('playing', () => {
-  if (!previewCandidate || previewAudio.paused) return;
+  if (!previewCandidate || previewAudio.paused || previewState === 'paused' || !playback.owns('preview')) return;
   previewState = 'playing';
   bindPreviewSession();
   syncPlaybackDom();
@@ -237,11 +238,11 @@ previewAudio.addEventListener('playing', () => {
 previewAudio.addEventListener('pause', () => {
   if (!previewCandidate || !previewAudio.paused || previewAudio.ended) return;
   previewState = 'paused';
-  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  playback.state('preview', 'paused');
   syncPlaybackDom();
 });
 previewAudio.addEventListener('ended', () => {
-  if (!previewAudio.ended || !previewCandidate) return;
+  if (!previewAudio.ended || !previewCandidate || previewState === 'paused') return;
   if (previewIndex + 1 < previewQueue.length) previewNext();
   else stopPreview();
 });
@@ -264,10 +265,16 @@ function togglePreview(): void {
 
 async function playPreview(index = previewIndex, restart = false): Promise<void> {
   const candidate = previewQueue[index];
-  if (!candidate) return;
+  if (!candidate || playback.interrupted) return;
   const version = ++previewVersion;
   try {
-    if (!previewCandidate) engine.setPreviewActive(true);
+    playback.claim('preview', {
+      play: () => { if (previewState === 'paused') void playPreview(); },
+      pause: pausePreview,
+      previoustrack: previewPrev,
+      nexttrack: previewNext,
+      seekto: ({ seekTime }) => { if (seekTime !== undefined) seekPreview(seekTime); },
+    }, stopPreview);
     if (candidate.id !== previewCandidate?.id) {
       previewCandidate = candidate;
       previewIndex = index;
@@ -275,11 +282,15 @@ async function playPreview(index = previewIndex, restart = false): Promise<void>
       if (!provider) return previewFailed();
       previewAudio.src = provider.buildDownloadRequestUrl(candidate, sourceConfig);
       previewAudio.load();
-      updatePreviewMetadata(candidate);
+
       if (showNowPlaying) syncNowPlayingTrack();
     } else if (restart || previewAudio.ended) {
       previewAudio.currentTime = 0;
     }
+    playback.metadata('preview', {
+      title: candidate.title, artist: candidate.artist, album: candidate.album || 'Превью',
+      artwork: candidate.coverUrl ? [{ src: candidate.coverUrl }] : [],
+    });
     previewState = 'loading';
     syncPlaybackDom();
     await previewAudio.play();
@@ -367,20 +378,18 @@ function parseFileName(fileName: string): { artist: string; title: string } {
 
 async function refreshLibrary(syncQueueIfIdle = false): Promise<void> {
   integrityReport = null;
-  const previous = new Map(tracks.map((t) => [t.id, t.opfsPath]));
+  const previous = tracksById;
   tracks = await storage.listTracks();
+  tracksById = new Map(tracks.map((t) => [t.id, t]));
   playlists = await storage.listPlaylists();
   quota = await storage.getQuotaInfo();
 
   for (const t of tracks) {
-    if (previous.has(t.id) && previous.get(t.id) !== t.opfsPath) {
-      coverUrls.delete(t.id);
+    const old = previous.get(t.id);
+    if (old && (old.opfsPath !== t.opfsPath || old.coverOpfsPath !== t.coverOpfsPath)) {
+      storage.covers.delete(t.id);
       coverColors.delete(t.id);
       engine.syncTrackMetadata(t);
-    }
-    if (t.coverOpfsPath && !coverUrls.has(t.id)) {
-      const url = await storage.getTrackCoverUrl(t);
-      if (url) coverUrls.set(t.id, url);
     }
   }
 
@@ -716,7 +725,6 @@ async function handleDownloadCandidate(candidate: ExternalTrackCandidate): Promi
         btn.setAttribute('aria-label', 'Сохранение трека');
       });
     });
-    if (previewCandidate?.id === candidate.id) stopPreview();
     downloadProgressMap.delete(candidate.id);
     await refreshLibrary(true);
     if (result.duplicate) {
@@ -793,15 +801,50 @@ function icon(name: keyof typeof icons): string {
 }
 
 function trackCoverUrl(track: LocalTrack): string | undefined {
-  return isDownloaded(track) ? coverUrls.get(track.id) : track.remoteCoverUrl;
+  return isDownloaded(track) ? storage.covers.peek(track.id) : track.remoteCoverUrl;
 }
 
 function currentCoverUrl(track: LocalTrack | ExternalTrackCandidate): string | undefined {
   return 'coverUrl' in track ? track.coverUrl : trackCoverUrl(track);
 }
 
-function renderCover(track: LocalTrack | ExternalTrackCandidate | null): string {
+const visibleCovers = new WeakSet<HTMLImageElement>();
+
+function loadListCover(image: HTMLImageElement): void {
+  const track = tracksById.get(image.dataset.localCover!);
+  if (!track || !image.isConnected) return;
+  visibleCovers.add(image);
+  void storage.getTrackCoverUrl(track).catch(() => null).then((url) => {
+    if (!image.isConnected || !visibleCovers.has(image)) return;
+    if (url && url === storage.covers.peek(track.id)) image.src = url;
+    else if (!url) updateCover(image.parentElement!, undefined);
+  });
+}
+
+const coverObserver = typeof IntersectionObserver === 'undefined' ? null :
+  new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const image = entry.target as HTMLImageElement;
+      if (entry.isIntersecting) loadListCover(image);
+      else {
+        visibleCovers.delete(image);
+        image.removeAttribute('src');
+      }
+    }
+  }, { rootMargin: '200px' });
+
+function observeCovers(root: ParentNode): void {
+  root.querySelectorAll<HTMLImageElement>('img[data-local-cover]').forEach((image) => {
+    if (coverObserver) coverObserver.observe(image);
+    else loadListCover(image);
+  });
+}
+
+function renderCover(track: LocalTrack | ExternalTrackCandidate | null, player = false): string {
   if (!track) return icon('note');
+  if (!player && 'opfsPath' in track && isDownloaded(track) && track.coverOpfsPath) {
+    return `<img data-local-cover="${esc(track.id)}" alt="" />`;
+  }
   const url = currentCoverUrl(track);
   return url ? `<img src="${esc(url)}" alt="" loading="lazy" />` : icon('note');
 }
@@ -1210,6 +1253,7 @@ function updatePlayButton(button: HTMLElement | null, playing: boolean, label: s
   if (!button) return;
   const glyph = loading ? 'loading' : playing ? 'pause' : 'play';
   if (!button.querySelector('.icon-' + glyph)) button.innerHTML = icon(glyph);
+  button.setAttribute('aria-busy', String(loading));
   button.setAttribute('aria-label', label);
   button.title = label;
 }
@@ -1276,8 +1320,19 @@ function createMiniPlayer(preview: boolean): HTMLElement {
     bindSwipe(sheet, 'sheet');
     bindNowPlaying();
     if (preview) updatePreviewProgress();
+    syncPlaybackDom();
   });
   return mini;
+}
+
+function loadingAudio(): boolean {
+  return previewCandidate ? previewState === 'loading' : playerState.status === 'loading';
+}
+
+function playbackLabel(playing: boolean): string {
+  if (loadingAudio()) return 'Загрузка. Поставить на паузу';
+  if (!previewCandidate && playerState.status === 'error') return 'Повторить воспроизведение';
+  return playing ? 'Пауза' : 'Воспроизвести';
 }
 
 function syncMiniPlayer(): void {
@@ -1295,12 +1350,25 @@ function syncMiniPlayer(): void {
   const title = mini.querySelector<HTMLElement>('.track-title')!;
   const artist = mini.querySelector<HTMLElement>('.track-sub')!;
   if (title.textContent !== current.title) title.textContent = current.title;
-  if (artist.textContent !== current.artist) artist.textContent = current.artist;
-  updateCover(mini.querySelector('.cover')!, currentCoverUrl(current));
+  const subtitle = !previewCandidate && playerState.status === 'error'
+    ? 'Ошибка · нажмите ▶ для повтора' : current.artist;
+  if (artist.textContent !== subtitle) artist.textContent = subtitle;
+  const url = currentCoverUrl(current);
+  updateCover(mini.querySelector('.cover')!, url);
+  if (!url && 'opfsPath' in current && current.coverOpfsPath && isDownloaded(current)) {
+    void storage.getTrackCoverUrl(current).then((src) => {
+      if (!src || previewCandidate || playerState.currentTrack !== current ||
+          src !== storage.covers.peek(current.id) || !mini?.isConnected) return;
+      updateCover(mini.querySelector('.cover')!, src);
+      const sheet = document.querySelector<HTMLElement>('#np-overlay .sheet');
+      if (sheet) {
+        updateCover(sheet.querySelector('.np-cover')!, src);
+        applyCoverColor(sheet, current);
+      }
+    }).catch(() => {});
+  }
   const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
-  const label = previewCandidate ? (playing ? 'Пауза превью' : 'Продолжить превью')
-    : (playing ? 'Пауза' : 'Воспроизвести');
-  updatePlayButton(mini.querySelector('#mini-play'), playing, label);
+  updatePlayButton(mini.querySelector('#mini-play'), playing, playbackLabel(playing), loadingAudio());
   if (previewCandidate) updatePreviewProgress();
   else updateProgressDomOnly(playerState);
 }
@@ -1315,7 +1383,7 @@ function syncPlaybackDom(): void {
     const current = button.dataset.playLocalId === activeId;
     button.closest('.track-row')?.classList.toggle('playing', current);
     const playing = current && playerState.status === 'playing';
-    updatePlayButton(button, playing, playing ? 'Пауза' : 'Воспроизвести');
+    updatePlayButton(button, playing, current ? playbackLabel(playing) : 'Воспроизвести', current && loadingAudio());
   });
   document.querySelectorAll<HTMLElement>('[data-preview-id]').forEach((button) => {
     const selected = button.dataset.previewId === previewCandidate?.id;
@@ -1326,7 +1394,7 @@ function syncPlaybackDom(): void {
   });
   syncMiniPlayer();
   const playing = previewCandidate ? previewState !== 'paused' : playerState.status === 'playing';
-  updatePlayButton(document.getElementById('np-play'), playing, playing ? 'Пауза' : 'Воспроизвести');
+  updatePlayButton(document.getElementById('np-play'), playing, playbackLabel(playing), loadingAudio());
 }
 
 function applyNowPlayingBackground(sheet: HTMLElement): void {
@@ -1375,6 +1443,7 @@ function applyCoverColor(sheet: HTMLElement, track: LocalTrack): void {
       if (!dominant.count) return;
       const color = [dominant.r, dominant.g, dominant.b].map((v) => Math.round(v / dominant.count)).join(' ');
       coverColors.set(track.id, color);
+      if (coverColors.size > 96) coverColors.delete(coverColors.keys().next().value!);
       sheet.style.setProperty('--cover-rgb', color);
     } catch {
       // Недоступная обложка не должна мешать воспроизведению.
@@ -1498,7 +1567,7 @@ function renderNowPlayingSheet(): string {
           ${preview ? '' : `<button class="sm" id="np-queue" aria-haspopup="dialog">${icon('queue')} Очередь</button>`}
           <button class="sm" id="np-close" aria-label="Закрыть">${icon('close')}</button>
         </div>
-        <div class="np-cover" ${lyricsTrackId ? 'hidden' : ''}>${renderCover(cur)}</div>
+        <div class="np-cover" ${lyricsTrackId ? 'hidden' : ''}>${renderCover(cur, true)}</div>
         ${lyricsTrackId ? '<div id="lyrics-panel" aria-label="Текст песни" role="region" tabindex="0"></div>' : ''}
         <div style="text-align:center">
           <div id="np-title" style="font-size:20px;font-weight:700">${esc(cur.title)}</div>
@@ -1731,35 +1800,55 @@ function renderPlaylistPickerModal(): string {
   `;
 }
 
+let updateWaiting = false;
+
+function updateLabel(): string {
+  if (updatingApp) return icon('loading') + ' Проверка обновлений…';
+  return icon('refresh') + (updateWaiting ? ' Установить обновление' : ' Проверить обновления');
+}
+
+function syncUpdateButton(): void {
+  const button = document.querySelector<HTMLButtonElement>('#btn-update-app');
+  if (!button) return;
+  button.disabled = updatingApp || backupBusy || importingFiles || downloadProgressMap.size > 0;
+  button.innerHTML = updateLabel();
+}
+
+function canUpdate(): boolean {
+  if (authPhase !== 'open' || !showSettings) return false;
+  if (loadingAudio() || playerState.status === 'playing' || previewState === 'playing') {
+    showToast('Поставьте музыку на паузу перед обновлением');
+    return false;
+  }
+  if (backupBusy || importingFiles || downloadProgressMap.size || backupParts.length || savingCollections.size) {
+    showToast('Завершите загрузки, импорт или экспорт перед обновлением');
+    return false;
+  }
+  if (editingTrack || document.querySelector('#set-overlay input:checked#cfg-forget') ||
+      Array.from(document.querySelectorAll<HTMLInputElement>('#set-overlay input.text-input'))
+        .some((input) => input.value !== input.defaultValue)) {
+    showToast('Сохраните изменения перед обновлением');
+    return false;
+  }
+  return true;
+}
+
 async function updateApp(): Promise<void> {
-  if (updatingApp || backupBusy) return;
-  if (importingFiles || downloadProgressMap.size || backupParts.length) return showToast('Завершите загрузки, импорт или экспорт перед обновлением');
+  if (updatingApp || !canUpdate()) return;
   updatingApp = true;
-  render();
+  syncUpdateButton();
   try {
-    const registration = await navigator.serviceWorker?.getRegistration();
-    if (registration) {
-      await registration.update();
-      // VitePWA включает skipWaiting. Не перезагружаем старую версию во время установки.
-      const worker = registration.installing ?? registration.waiting;
-      if (worker) {
-        await new Promise<void>((resolve, reject) => {
-          const check = () => {
-            if (worker.state !== 'activated' && worker.state !== 'redundant') return;
-            worker.removeEventListener('statechange', check);
-            if (worker.state === 'activated') resolve();
-            else reject(new Error('Установка не завершена'));
-          };
-          worker.addEventListener('statechange', check);
-          check();
-        });
-      }
+    const result = await installUpdate(canUpdate);
+    if (result === 'current') showToast('Установлена последняя версия', 'ok');
+    if (result === 'activated' && canUpdate()) {
+      flushPlayback();
+      window.location.reload();
     }
-    window.location.reload();
   } catch {
-    updatingApp = false;
-    render();
     showToast('Не удалось обновить приложение. Проверьте подключение к сети.', 'err');
+  } finally {
+    updatingApp = false;
+    syncUpdateButton();
   }
 }
 
@@ -1784,7 +1873,7 @@ function renderSettingsModal(): string {
           <button class="sm" id="set-close">Закрыть</button>
         </div>
         <button id="btn-update-app" ${busy ? 'disabled' : ''}>
-          ${updatingApp ? icon('loading') + ' Проверка обновлений…' : icon('refresh') + ' Обновить приложение'}
+          ${updateLabel()}
         </button>
         <button id="set-import" ${busy ? 'disabled' : ''}>${icon('plus')} Импортировать файлы</button>
         <button id="btn-lock-app" class="danger" ${busy ? 'disabled' : ''}>${icon('lock')} Заблокировать / Выйти</button>
@@ -1911,6 +2000,8 @@ function render(): void {
   const playingSheet = root.querySelector<HTMLElement>('#np-overlay .sheet');
   if (playingSheet) applyNowPlayingBackground(playingSheet);
 
+  coverObserver?.disconnect();
+  observeCovers(root);
   bindDomEvents();
   syncPlaybackDom();
 }
@@ -2010,9 +2101,8 @@ function bindSwipe(element: HTMLElement, surface: SwipeSurface, goBack?: () => v
       if (-dy > 35) document.getElementById('mini-open')?.click();
     } else if (swipe === 'down') {
       if (dy > 45) {
-        // Закрываем и приостановленный плеер, чтобы под превью не появилась вторая плашка.
-        if (playerState.currentTrack) engine.stop();
         if (previewCandidate) stopPreview();
+        else engine.stop();
       }
     } else if (Math.abs(dx) > 55) {
       if (previewCandidate) {
@@ -2077,6 +2167,7 @@ function refreshQueueSheet(): void {
   if (!sheet) return;
   if (!previous) sheet.parentElement?.classList.add('opening');
   sheet.scrollTop = scroll;
+  observeCovers(sheet);
   bindSwipe(sheet, 'sheet');
   bindQueueSheet();
 }
@@ -2312,7 +2403,7 @@ function bindDomEvents(): void {
         render();
         return showToast(storageError(err), 'err');
       }
-      coverUrls.delete(id);
+      storage.covers.delete(id);
       coverColors.delete(id);
       removeTrackFromQueue(id);
       await refreshLibrary();
@@ -2629,6 +2720,15 @@ function updateProgressDomOnly(state: PlayerStateSnapshot): void {
   if (durEl) durEl.textContent = formatTime(state.duration);
 }
 
+function flushPlayback(): void {
+  if (authPhase === 'open') persistence.save(engine.getState(), playingDownloads, true);
+}
+
+window.addEventListener('pagehide', flushPlayback);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushPlayback();
+});
+
 engine.subscribe((state) => {
   if (authPhase !== 'open') {
     playerState = state;
@@ -2637,12 +2737,13 @@ engine.subscribe((state) => {
   }
   const prev = playerState;
   playerState = state;
-  if ((state.status === 'loading' || state.status === 'playing') && prev.status !== state.status && previewCandidate) stopPreview();
+  persistence.save(state, playingDownloads);
   if (state.status === 'error' && prev.status !== 'error' && state.errorMessage) {
     showToast(state.errorMessage, 'err');
   }
 
   const changedTrack = prev.currentTrack?.id !== state.currentTrack?.id;
+  if (changedTrack) storage.covers.pinned = state.currentTrack?.id;
   if (changedTrack && showNowPlaying && !previewCandidate) syncNowPlayingTrack();
   if (lyricsTrackId === state.currentTrack?.id) syncLyrics?.(state.currentTime);
 
@@ -2678,7 +2779,10 @@ diagLog.subscribe((entries) => {
 
 async function bootstrap(): Promise<void> {
   quota = await storage.init();
-  await refreshLibrary(true);
+  await refreshLibrary();
+  if (authPhase !== 'open') return;
+  playingDownloads = persistence.restore(tracks);
+  if (tracks.length && !engine.getState().queueLength) engine.setQueue(tracks);
   if (tracks.length > 0) {
     activeTab = 'library';
     render();
@@ -2733,6 +2837,11 @@ function lockApp(): void {
   syncLyrics = null;
   stopPreview();
   engine.stop();
+  persistence.clear();
+  coverObserver?.disconnect();
+  storage.covers.clear();
+  coverColors.clear();
+  clearOfflineArtwork();
   try {
     clearRememberedAuth();
   } catch {
@@ -2801,12 +2910,10 @@ function renderLock(message = ''): void {
 
 async function startApp(): Promise<void> {
   const urlToken = takeUrlToken();
-  registerSW({
-    immediate: true,
-    onOfflineReady() {
-      diagLog.log('SYSTEM', 'PWA готова к офлайн-работе');
-    },
-  });
+  void registerApp((waiting) => {
+    updateWaiting = waiting;
+    syncUpdateButton();
+  }).catch(() => diagLog.log('ERROR', 'Не удалось зарегистрировать Service Worker'));
   if (rememberedAuth) {
     enterLibrary();
     return;

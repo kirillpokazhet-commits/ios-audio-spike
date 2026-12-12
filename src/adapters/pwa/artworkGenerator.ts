@@ -1,8 +1,12 @@
+import { ArtworkCache } from './ArtworkCache';
+
 /**
  * Генерирует локальную квадратную PNG-обложку 512x512 в памяти (Blob URL),
  * чтобы экран блокировки iOS отображал обложку даже в авиарежиме.
  */
-const artworkCache = new Map<string, string>();
+const artworkCache = new ArtworkCache(4);
+
+export function clearOfflineArtwork(): void { artworkCache.clear(); }
 
 const PALETTES: Array<[string, string]> = [
   ['#4f46e5', '#06b6d4'],
@@ -13,14 +17,17 @@ const PALETTES: Array<[string, string]> = [
 ];
 
 export async function getOfflineArtworkUrl(trackId: string, index: number, title: string): Promise<string> {
-  const existing = artworkCache.get(trackId);
-  if (existing) return existing;
+  const key = JSON.stringify([trackId, index, title]);
+  artworkCache.pinned = key;
+  return await artworkCache.get(key, () => drawArtwork(index, title)) ?? '';
+}
 
+async function drawArtwork(index: number, title: string): Promise<Blob | null> {
   const canvas = document.createElement('canvas');
   canvas.width = 512;
   canvas.height = 512;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
+  if (!ctx) return null;
 
   const [c1, c2] = PALETTES[index % PALETTES.length];
   const grad = ctx.createLinearGradient(0, 0, 512, 512);
@@ -44,12 +51,7 @@ export async function getOfflineArtworkUrl(trackId: string, index: number, title
 
   ctx.font = '500 22px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
-  ctx.fillText('OFFLINE OPFS SPIKE', 256, 390);
+  ctx.fillText('Моя музыка', 256, 390);
 
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-  if (!blob) return '';
-
-  const url = URL.createObjectURL(blob);
-  artworkCache.set(trackId, url);
-  return url;
+  return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
 }

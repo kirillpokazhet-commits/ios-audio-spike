@@ -1,3 +1,4 @@
+import { ArtworkCache } from './ArtworkCache';
 import { muzonovId } from '../../../relay/muzonov-id.js';
 import Dexie, { type EntityTable } from 'dexie';
 import type { IStoragePort } from '../../core/ports/IStoragePort';
@@ -46,7 +47,7 @@ export class OpfsStorageAdapter implements IStoragePort {
   private pending = new Map<string, {
     resolve: (val: number) => void; reject: (err: Error) => void; timer: number;
   }>();
-  private coverUrlCache = new Map<string, string>();
+  readonly covers = new ArtworkCache(96);
 
   private startWorker(): Worker {
     const worker = new OpfsWorker();
@@ -219,7 +220,7 @@ export class OpfsStorageAdapter implements IStoragePort {
       await this.db.tracks.put(updated);
       return { updated, job: await this.scheduleDelete(track) };
     });
-    this.releaseCover(trackId);
+    this.covers.delete(trackId);
     await this.finishDelete(job);
     return updated;
   }
@@ -289,7 +290,7 @@ export class OpfsStorageAdapter implements IStoragePort {
             coverOpfsPath: files.coverOpfsPath ? current.coverOpfsPath : undefined });
           return { track, job };
         });
-        this.releaseCover(broken.id);
+        this.covers.delete(broken.id);
         await this.finishDelete(repaired.job);
         return repaired.track;
       }
@@ -370,14 +371,7 @@ export class OpfsStorageAdapter implements IStoragePort {
   async getTrackCoverUrl(track: LocalTrack): Promise<string | null> {
     if (!isDownloaded(track)) return track.remoteCoverUrl || null;
     if (!track.coverOpfsPath) return null;
-    const cached = this.coverUrlCache.get(track.id);
-    if (cached) return cached;
-
-    const typed = await this.getTrackCoverBlob(track);
-    if (!typed) return null;
-    const url = URL.createObjectURL(typed);
-    this.coverUrlCache.set(track.id, url);
-    return url;
+    return this.covers.get(track.id, () => this.getTrackCoverBlob(track));
   }
 
   async ensureTrackHashes(): Promise<number> {
@@ -405,12 +399,6 @@ export class OpfsStorageAdapter implements IStoragePort {
   private async deleteFiles(track: Pick<LocalTrack, 'opfsPath' | 'coverOpfsPath'>): Promise<void> {
     if (track.opfsPath) await this.callWorker({ type: 'delete', dirName: AUDIO_DIR, fileName: track.opfsPath });
     if (track.coverOpfsPath) await this.callWorker({ type: 'delete', dirName: COVERS_DIR, fileName: track.coverOpfsPath });
-  }
-
-  private releaseCover(trackId: string): void {
-    const cached = this.coverUrlCache.get(trackId);
-    if (cached) URL.revokeObjectURL(cached);
-    this.coverUrlCache.delete(trackId);
   }
 
   private async scheduleDelete({ opfsPath, coverOpfsPath }: StoredFiles): Promise<PendingDelete> {
@@ -450,7 +438,7 @@ export class OpfsStorageAdapter implements IStoragePort {
       });
       if (track.opfsPath || track.coverOpfsPath) return this.scheduleDelete(track);
     });
-    this.releaseCover(trackId);
+    this.covers.delete(trackId);
     if (job) await this.finishDelete(job);
   }
 
@@ -462,7 +450,7 @@ export class OpfsStorageAdapter implements IStoragePort {
       await this.db.tracks.clear();
       await this.db.playlists.toCollection().modify({ trackIds: [] });
     });
-    for (const id of this.coverUrlCache.keys()) this.releaseCover(id);
+    this.covers.clear();
     await this.retryDeletes();
   }
 
