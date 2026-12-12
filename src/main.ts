@@ -119,6 +119,7 @@ let playlistModalTrackId: string | null = null;
 let trackMenuId: string | null = null;
 let editingTrack: Pick<LocalTrack, 'id' | 'title' | 'artist' | 'album'> | null = null;
 let showQueue = false;
+let editingQueue = false;
 let showNowPlaying = false;
 let lyricsTrackId: string | null = null;
 let syncLyrics: ((time: number) => void) | null = null;
@@ -1576,6 +1577,7 @@ function renderQueueSheet(): string {
   if (!showQueue) return '';
   const start = playerState.currentIndex + 1;
   const upcoming = engine.getQueue().slice(start);
+  const editing = editingQueue && upcoming.length > 1;
   const current = playerState.currentTrack;
   return `
     <div class="overlay" id="queue-overlay">
@@ -1586,18 +1588,25 @@ function renderQueueSheet(): string {
         </div>
         ${current ? `<div class="track-row playing">${queueTrackInfo(current)}${icon('note')}</div>` : ''}
         ${upcoming.length ? `
-          <div class="queue-caption">Далее · ${upcoming.length}</div>
+          <div class="queue-caption">
+            <span>Далее · ${upcoming.length}</span>
+            ${upcoming.length > 1 ? `<button class="sm" id="queue-order" aria-pressed="${editing}">
+              ${icon(editing ? 'check' : 'sort')} ${editing ? 'Готово' : 'Изменить порядок'}</button>` : ''}
+          </div>
           ${queueList.render(upcoming.length, (i) => {
             const track = upcoming[i];
             return `
               <div class="track-row">
-                <button class="queue-track" data-queue-play="${start + i}">
+                ${editing ? `<div class="queue-track">${queueTrackInfo(track)}</div>
+                  <button class="queue-step" data-queue-up="${start + i}" aria-label="Выше · ${esc(track.title)}" ${i ? '' : 'disabled'}>${icon('back')}</button>
+                  <button class="queue-step" data-queue-down="${start + i}" aria-label="Ниже · ${esc(track.title)}" ${i + 1 < upcoming.length ? '' : 'disabled'}>${icon('back')}</button>`
+                : `<button class="queue-track" data-queue-play="${start + i}">
                   ${queueTrackInfo(track)}
                   ${icon('play')}
                 </button>
                 <button class="queue-remove" data-queue-remove="${start + i}" aria-label="Убрать из очереди: ${esc(track.title)}">
                   ${icon('remove')}
-                </button>
+                </button>`}
               </div>`;
           })}` : '<div class="queue-caption">В очереди больше нет треков</div>'}
       </div>
@@ -1963,6 +1972,7 @@ function bindTrackMenu(trigger?: HTMLElement): void {
 }
 
 function openQueue(): void {
+  editingQueue = false;
   trackMenuId = null;
   removeOverlay('track-menu-overlay');
   showQueue = true;
@@ -1991,8 +2001,29 @@ function bindQueueSheet(): void {
   queueList.mount(observeCovers, unobserveCovers);
   overlay.addEventListener('click', (event) => {
     if (!(event.target instanceof Element)) return;
-    const button = event.target.closest<HTMLElement>('#queue-close, [data-queue-play], [data-queue-remove]');
+    const button = event.target.closest<HTMLButtonElement>('button');
     if (!button && event.target !== overlay) return;
+    if (button?.id === 'queue-order') {
+      editingQueue = !editingQueue;
+      refreshQueueSheet();
+      document.getElementById('queue-order')?.focus({ preventScroll: true });
+      return;
+    }
+    if (button?.classList.contains('queue-step')) {
+      const up = button.dataset.queueUp !== undefined;
+      const from = Number(button.dataset.queueUp ?? button.dataset.queueDown);
+      const to = from + (up ? -1 : 1);
+      if (engine.moveUpcoming(from, to)) {
+        refreshQueueSheet();
+        requestAnimationFrame(() => {
+          const target = document.querySelector<HTMLButtonElement>(`[data-queue-${up ? 'up' : 'down'}="${to}"]`);
+          const focus = target?.disabled ? target.parentElement?.querySelector<HTMLButtonElement>('button:enabled') : target;
+          focus?.focus({ preventScroll: true });
+          focus?.scrollIntoView({ block: 'nearest' });
+        });
+      }
+      return;
+    }
     if (button?.dataset.queueRemove !== undefined) {
       engine.removeFromQueue(Number(button.dataset.queueRemove));
       return;

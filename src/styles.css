@@ -679,6 +679,9 @@ button.pl-card { text-align: left; font-weight: 400; }
 #track-menu-overlay .track-meta span, #queue-overlay .track-meta span { display: block; }
 
 .queue-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin: 4px 0;
   font-size: 14px;
   color: var(--muted);
@@ -694,6 +697,8 @@ button.pl-card { text-align: left; font-weight: 400; }
 }
 
 .queue-track {
+  display: flex;
+  align-items: center;
   flex: 1;
   min-width: 0;
   text-align: left;
@@ -706,6 +711,15 @@ button.pl-card { text-align: left; font-weight: 400; }
   color: var(--muted);
   font-size: 17px;
 }
+
+#queue-order, .queue-step {
+  background: transparent;
+  color: var(--accent);
+}
+.queue-step { width: 44px; padding: 0; }
+.queue-step:disabled { color: #57575e; }
+[data-queue-up] .icon { transform: rotate(90deg); }
+[data-queue-down] .icon { transform: rotate(-90deg); }
 
 /* Touch gestures */
 #app:has(.playlist-detail, .artist-detail, .collection-detail) {

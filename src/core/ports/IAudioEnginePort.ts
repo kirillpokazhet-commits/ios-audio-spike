@@ -10,6 +10,7 @@ export interface IAudioEnginePort {
   getQueue(): LocalTrack[];
   syncTrackMetadata(track: LocalTrack): void;
   removeFromQueue(index: number): void;
+  moveUpcoming(from: number, to: number): boolean;
   setTransitionMode(mode: TransitionMode): void;
   setAudioSessionEnabled(enabled: boolean): void;
   setShuffle(enabled: boolean): void;
